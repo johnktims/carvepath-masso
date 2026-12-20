@@ -22,6 +22,7 @@ permissions:
 
 jobs:
   release:
+    if: github.repository_owner == 'CAMCarve'
     name: Build and release both plugins
     runs-on: ubuntu-latest
     steps:
