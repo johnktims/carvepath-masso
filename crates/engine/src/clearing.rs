@@ -55,6 +55,31 @@ pub fn inset(outer: &[P2], holes: &[Vec<P2>], d: f64, step: f64) -> Vec<Vec<P2>>
     off.ccw_plines.iter().chain(off.cw_plines.iter()).map(|ip| flatten_pline(&ip.polyline, step)).filter(|l| l.len() >= 3).collect()
 }
 
+/// Several regions (each an outer loop and its holes) offset together as one shape, so regions
+/// that grow into each other merge. `d` > 0 grows them, `d` < 0 shrinks them. Returns the
+/// loops, flattened: outer boundaries anticlockwise, holes clockwise, none overlapping.
+pub fn grow_all(regions: &[(Vec<P2>, Vec<Vec<P2>>)], d: f64, step: f64) -> Vec<Vec<P2>> {
+    let mut plines = Vec::new();
+    for (outer, holes) in regions {
+        plines.push(pline(outer, true));
+        plines.extend(holes.iter().map(|h| pline(h, false)));
+    }
+    let shape = Shape::from_plines(plines);
+    let off = shape.parallel_offset(-d, &ShapeOffsetOptions::default());
+    let mut loops: Vec<Vec<P2>> = Vec::new();
+    for (ip, ccw) in off.ccw_plines.iter().map(|p| (p, true)).chain(off.cw_plines.iter().map(|p| (p, false))) {
+        let mut l = flatten_pline(&ip.polyline, step);
+        if l.len() < 3 {
+            continue;
+        }
+        if (signed_area(&l) > 0.0) != ccw {
+            l.reverse();
+        }
+        loops.push(l);
+    }
+    loops
+}
+
 /// Concentric pocketing loops for a flat end mill of radius `r`, starting at
 /// `start` inside the region (the floor's edge) and stepping `stepover` inward
 /// until nothing is left. Innermost loops come first (cut from the middle out).

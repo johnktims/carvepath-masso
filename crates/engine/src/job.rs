@@ -15,7 +15,40 @@ pub const LEGACY_METADATA_KEY: &str = "org.vcarve-plugin.job";
 
 /// The names of the design's sketches, from `document.inspect`.
 pub fn sketch_names(doc: &serde_json::Value) -> Vec<String> {
-    doc["sketches"].as_array().map(|a| a.iter().filter_map(|s| s["name"].as_str().map(String::from)).collect()).unwrap_or_default()
+    let sketches = doc["sketches"].as_array();
+    let mut names: Vec<String> = sketches.map(|a| a.iter().filter_map(|s| s["name"].as_str().map(String::from)).collect()).unwrap_or_default();
+    // A staged replacement must use a free host name while the previous drawing still exists.
+    // The saved owner ID and name, rather than the host name suffix, identify the live toolpath.
+    if let (Some(sketches), Some(owners)) = (sketches, doc["metadata"]["org.carvepath.preview_owners"]["sketches"].as_object()) {
+        for (slot, owner) in owners {
+            if let Some(name) = slot.strip_prefix("flat:") {
+                let canonical = format!("{name} toolpath");
+                names.retain(|saved| saved != &canonical);
+                if sketches.iter().any(|sketch| sketch["id"] == owner["id"] && sketch["name"] == owner["name"]) {
+                    names.push(canonical);
+                }
+            }
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+#[test]
+fn saved_preview_owner_resolves_a_staged_host_name() {
+    let doc = serde_json::json!({
+        "sketches": [
+            {"id": 3, "name": "Relief toolpath"},
+            {"id": 4, "name": "Relief toolpath (Carvepath 2)"}
+        ],
+        "metadata": {"org.carvepath.preview_owners": {"sketches": {
+            "flat:Relief": {"id": 4, "name": "Relief toolpath (Carvepath 2)"}
+        }}}
+    });
+    assert_eq!(sketch_names(&doc).iter().filter(|name| *name == "Relief toolpath").count(), 1);
+    let mut absent = doc;
+    absent["sketches"].as_array_mut().unwrap().pop();
+    assert!(!sketch_names(&absent).iter().any(|name| name == "Relief toolpath"));
 }
 
 /// The design's toolpath list from its metadata object: the current key, else the legacy one.
@@ -26,10 +59,23 @@ pub fn stored(metadata: &serde_json::Value) -> Option<&serde_json::Value> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum InlayPart {
+    /// Both parts in the job's material, the plug beside the pocket (one blank).
     #[default]
     Both,
     Female,
     Male,
+    /// The pocket in the job's material and the plug, where the pocket is, in a second blank:
+    /// exported as a file for each blank, never mixed.
+    Pair,
+}
+
+/// Which piece of material an inlay pair's operation cuts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blank {
+    /// The job's material (Job Setup), where the pocket is cut.
+    Pocket,
+    /// The second blank the plug is cut from.
+    Plug,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -49,6 +95,8 @@ pub enum Kind {
     Finishing3d(crate::relief::FinishParams),
     PhotoVcarve(crate::image::PhotoParams),
     LaserProfile(crate::laser::LaserParams),
+    Rounding(ops::RoundingParams),
+    RotaryRelief(ops::RotaryReliefParams),
 }
 
 impl Kind {
@@ -68,6 +116,8 @@ impl Kind {
             Kind::Finishing3d(p) => &mut p.tool,
             Kind::PhotoVcarve(p) => &mut p.tool,
             Kind::LaserProfile(p) => &mut p.tool,
+            Kind::Rounding(p) => &mut p.tool,
+            Kind::RotaryRelief(p) => &mut p.tool,
         }
     }
     /// The toolpath's main tool (V-carve and inlay: the V-bit).
@@ -86,6 +136,8 @@ impl Kind {
             Kind::Finishing3d(p) => &p.tool,
             Kind::PhotoVcarve(p) => &p.tool,
             Kind::LaserProfile(p) => &p.tool,
+            Kind::Rounding(p) => &p.tool,
+            Kind::RotaryRelief(p) => &p.tool,
         }
     }
     /// The depth the toolpath is set to cut, mm, for the kinds that have one setting for it
@@ -114,6 +166,8 @@ impl Kind {
             Kind::ThreadMill(_) => &[ThreadMill],
             Kind::Roughing3d(_) | Kind::Finishing3d(_) => &[EndMill, BallNose, BullNose, TaperedBallNose],
             Kind::LaserProfile(_) => &[Laser],
+            Kind::Rounding(_) => &[EndMill],
+            Kind::RotaryRelief(_) => &[BallNose],
         }
     }
     /// Use a library tool for this toolpath: its exact shape, flutes, cutting length, tool number
@@ -149,6 +203,31 @@ impl Kind {
 }
 
 impl Kind {
+    /// An inlay's clearing tool from the Tool Database: its number, name, diameter, speeds and
+    /// feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of its own.
+    pub fn use_library_clear_tool(&mut self, lib: &Tool) -> Result<(), Error> {
+        let Kind::Inlay { params, clear_tool, .. } = self else {
+            return err("only an inlay takes a clearing tool here");
+        };
+        if lib.kind != ToolKind::EndMill {
+            return err(format!("{} is a {:?}; an inlay's clearing tool must be a flat end mill", lib.name(), lib.kind));
+        }
+        if !(lib.diameter > 0.0) {
+            return err(format!("{} has no diameter", lib.name()));
+        }
+        params.flat_tool_diameter = lib.diameter;
+        if params.stepdown <= 0.0 && lib.pass_depth > 0.0 {
+            params.stepdown = lib.pass_depth;
+        }
+        let mut t = lib.clone();
+        t.stepover = params.stepover;
+        t.pass_depth = params.stepdown;
+        *clear_tool = Some(t);
+        Ok(())
+    }
+}
+
+impl Kind {
     pub fn label(&self) -> &'static str {
         match self {
             Kind::Vcarve { .. } => "V-carve",
@@ -165,6 +244,8 @@ impl Kind {
             Kind::Finishing3d(_) => "3D Finishing",
             Kind::PhotoVcarve(_) => "Photo V-carve",
             Kind::LaserProfile(_) => "Laser Profile",
+            Kind::Rounding(_) => "Round square stock",
+            Kind::RotaryRelief(_) => "Rotary relief finish",
         }
     }
 }
@@ -176,6 +257,14 @@ impl Kind {
         match self {
             Kind::Roughing3d(p) if p.image.is_none() => Some((&p.source, p.tool.diameter)),
             Kind::Finishing3d(p) if p.image.is_none() => Some((&p.source, p.tool.diameter)),
+            _ => None,
+        }
+    }
+    /// For 3D toolpaths: the area the tool's centre stays in.
+    pub fn boundary(&self) -> Option<&crate::relief::Boundary> {
+        match self {
+            Kind::Roughing3d(p) => Some(&p.boundary),
+            Kind::Finishing3d(p) => Some(&p.boundary),
             _ => None,
         }
     }
@@ -257,7 +346,119 @@ pub struct Job {
     pub sources: std::collections::BTreeMap<String, String>,
 }
 
+/// The single Profile or Pocket eligible for a wrapped path preview. The exporter separately
+/// admits a restricted open Quick Engrave; its wrapped preview is deliberately omitted.
+pub fn wrapped_kind(paths: &[ToolpathDef]) -> Option<ops::Wrapped> {
+    match paths {
+        [t] if matches!(t.kind, Kind::Profile(_)) => Some(ops::Wrapped::Profile),
+        [t] if matches!(t.kind, Kind::Pocket(_)) => Some(ops::Wrapped::Pocket),
+        _ => None,
+    }
+}
+
+// Legacy readers require an array at "toolpaths". Tag the entire list so even
+// unsupported or mixed rotary jobs cannot be exported as planar by an older build.
+// Each cylinder axis has its own tag, so an exporter that knows only X refuses a Y list.
+// A list with a 3D toolpath on side 2 is tagged too: a build without sides would
+// read it as side 1 and cut the underside's model into the top.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaggedPaths {
+    RotaryX(serde_json::Value),
+    RotaryY(serde_json::Value),
+    RotaryReliefX(serde_json::Value),
+    RotaryReliefY(serde_json::Value),
+    #[serde(rename = "underside_3d")]
+    Underside3d(serde_json::Value),
+}
+
+/// The key a planar toolpath list with a side 2 3D toolpath is saved under.
+pub const UNDERSIDE_TAG: &str = "underside_3d";
+
+pub fn rotary_relief_tag(axis: crate::setup::WrapAxis) -> &'static str {
+    match axis {
+        crate::setup::WrapAxis::X => "rotary_relief_x",
+        crate::setup::WrapAxis::Y => "rotary_relief_y",
+    }
+}
+
+/// The key a rotary toolpath list is saved under for a cylinder along `axis`.
+pub fn rotary_tag(axis: crate::setup::WrapAxis) -> &'static str {
+    match axis {
+        crate::setup::WrapAxis::X => "rotary_x",
+        crate::setup::WrapAxis::Y => "rotary_y",
+    }
+}
+
 impl Job {
+    pub fn metadata_value(&self, setup: &crate::setup::Setup) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        value["version"] = 1.into();
+        if let Some(paths) = value["toolpaths"].as_array_mut() {
+            for (saved, def) in paths.iter_mut().zip(&self.toolpaths) {
+                if let Kind::RotaryRelief(p) = &def.kind {
+                    saved["grid"] = p.grid.packed();
+                }
+            }
+        }
+        // An underside list must keep its refusal tag even if a malformed setup says rotary:
+        // an older exporter understands a rotary tag but would cut side 2 as side 1. A valid
+        // reader refuses the mixed setup before reaching export.
+        if self.toolpaths.iter().any(|t| t.kind.cut_side() == crate::relief::CutSide::Two) {
+            let paths = value["toolpaths"].take();
+            value["toolpaths"] = serde_json::json!(TaggedPaths::Underside3d(paths));
+            return value;
+        }
+        if self.toolpaths.iter().any(|t| matches!(t.kind, Kind::RotaryRelief(_))) {
+            let paths = value["toolpaths"].take();
+            let axis = setup.machine.map_or(crate::setup::WrapAxis::X, |m| m.wrap_axis);
+            value["toolpaths"] = serde_json::json!(match axis {
+                crate::setup::WrapAxis::X => TaggedPaths::RotaryReliefX(paths),
+                crate::setup::WrapAxis::Y => TaggedPaths::RotaryReliefY(paths),
+            });
+            return value;
+        }
+        // A Y list is tagged even while empty: an X-only build reading a plain [] would take the
+        // design for a cylinder along X. Empty X lists keep the base's plain array.
+        let tag = |m: &crate::setup::MachineSetup| m.wrap_axis == crate::setup::WrapAxis::Y || !self.toolpaths.is_empty();
+        if let Some(m) = setup.machine.filter(|m| m.wrap_diameter.is_some() && tag(m)) {
+            let paths = value["toolpaths"].take();
+            value["toolpaths"] = serde_json::json!(match m.wrap_axis {
+                crate::setup::WrapAxis::X => TaggedPaths::RotaryX(paths),
+                crate::setup::WrapAxis::Y => TaggedPaths::RotaryY(paths),
+            });
+        }
+        value
+    }
+
+    /// Read both metadata keys. A rotary list must never fall back to planar
+    /// motion if Machine Setup was removed or could not be decoded.
+    pub fn from_metadata(metadata: &serde_json::Value) -> Result<(Self, crate::setup::Setup), String> {
+        let setup = crate::setup::stored(metadata)?;
+        let Some(raw) = stored(metadata).filter(|v| !v.is_null()) else { return Ok((Self::default(), setup)) };
+        let mut value = raw.clone();
+        if value["toolpaths"].is_object() {
+            // `setup::stored` has already matched the tag to Machine Setup's cylinder axis,
+            // or an underside tag to a planar job.
+            let (TaggedPaths::RotaryX(paths)
+            | TaggedPaths::RotaryY(paths)
+            | TaggedPaths::RotaryReliefX(paths)
+            | TaggedPaths::RotaryReliefY(paths)
+            | TaggedPaths::Underside3d(paths)) = serde_json::from_value(value["toolpaths"].take()).map_err(|e| e.to_string())?;
+            value["toolpaths"] = paths;
+        }
+        if let Some(paths) = value["toolpaths"].as_array_mut() {
+            for saved in paths {
+                if saved["type"] == "rotary_relief" {
+                    let grid = crate::ops::RadiusGrid::unpacked(&saved["grid"])?;
+                    saved["grid"] = serde_json::to_value(grid).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let job = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        Ok((job, setup))
+    }
+
     /// Add or replace (by name, keeping its place in the list).
     pub fn upsert(&mut self, def: ToolpathDef) {
         match self.toolpaths.iter_mut().find(|t| t.name == def.name) {
@@ -380,6 +581,8 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
             }
             Ok(named(vec![ops::thread_mill(&circles, p)?]))
         }
+        Kind::Rounding(_) => err(format!("{}: square stock is computed by its dedicated rotary planner", def.name)),
+        Kind::RotaryRelief(_) => err(format!("{}: rotary relief is computed by its dedicated radial planner", def.name)),
         Kind::Roughing3d(_) | Kind::Finishing3d(_) | Kind::PhotoVcarve(_) => {
             err(format!("{}: a 3D toolpath is computed from its model, not a sketch", def.name))
         }
@@ -393,8 +596,15 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
                     def.name
                 ));
             }
+            // Settings that can't make a fitting pair are refused before any file is written. A
+            // V-bit's reach is known only from the Tool Database (a hand-set one has no diameter).
+            let known_bit = v_tool.number.is_some() || v_tool.library_name.is_some();
+            let warnings = inlay.check(params, v_tool, clear_tool.as_ref(), known_bit, *part).map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
             let shapes = regions()?;
-            let (female, mut male) = ops::inlay(&shapes, inlay, params, v_tool, clear_tool.as_ref())?;
+            let (female, mut male) = ops::inlay_with_female_floor(&shapes, inlay, params, v_tool, clear_tool.as_ref(), *part == InlayPart::Pair)?;
+            for o in &mut male {
+                o.warnings.extend(warnings.iter().cloned());
+            }
             if *part == InlayPart::Both {
                 // Cut in one place, the plug would cut away its own pocket: put it beside it.
                 ops::shift_x(&mut male, ops::inlay_plug_shift(&shapes, inlay.margin));
@@ -409,7 +619,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
             Ok(match part {
                 InlayPart::Female => tag(female, "pocket"),
                 InlayPart::Male => tag(male, "plug"),
-                InlayPart::Both => {
+                InlayPart::Both | InlayPart::Pair => {
                     let mut v = tag(female, "pocket");
                     v.extend(tag(male, "plug"));
                     v
@@ -419,20 +629,235 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
     }
 }
 
-/// Compute a 3D toolpath from its model's height map (machine coordinates).
+/// The blank an operation of a two-blank inlay (`InlayPart::Pair`) cuts; `None` for any other
+/// toolpath's (they cut the job's material).
+pub fn inlay_blank(def: &ToolpathDef, op: &Operation) -> Option<Blank> {
+    if !matches!(def.kind, Kind::Inlay { part: InlayPart::Pair, .. }) {
+        return None;
+    }
+    let what = op.name.strip_prefix(def.name.as_str())?.strip_prefix(" - ")?;
+    if what.starts_with("plug") {
+        Some(Blank::Plug)
+    } else if what.starts_with("pocket") {
+        Some(Blank::Pocket)
+    } else {
+        None
+    }
+}
+
+/// What the files of a two-blank inlay say about their blanks, at the top.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlayNotes {
+    /// Same in the pocket's and the plug's files when they were made together (see
+    /// [`ops::inlay_pair_id`]).
+    pub pair_id: String,
+    pub pocket: Vec<String>,
+    pub plug: Vec<String>,
+}
+
+fn mm_in(mm: f64) -> String {
+    let t = |v: f64, places: usize| {
+        let s = format!("{v:.places$}");
+        let s = s.trim_end_matches('0').trim_end_matches('.');
+        if s == "-0" { "0".to_string() } else { s.to_string() }
+    };
+    format!("{} mm = {} in", t(mm, 3), t(mm / 25.4, 4))
+}
+
+/// The notes for a two-blank inlay's files, from its operations as rebuilt (any coordinates, the
+/// same each time). `None` for any other toolpath.
+pub fn inlay_notes(def: &ToolpathDef, ops: &[Operation]) -> Option<InlayNotes> {
+    let Kind::Inlay { inlay, params, v_tool, part: InlayPart::Pair, .. } = &def.kind else { return None };
+    let (plug, pocket): (Vec<Operation>, Vec<Operation>) = ops.iter().cloned().partition(|o| inlay_blank(def, o) == Some(Blank::Plug));
+    let pair_id = ops::inlay_pair_id(&pocket, &plug, inlay, params.bit_angle_deg);
+    let tools = |v: &[Operation]| ops::job_tools(v).join(", then the ");
+    let fit = format!(
+        "Pocket depth {}, glue gap {}, surface clearance {}, both parts with the {}",
+        mm_in(inlay.pocket_depth),
+        mm_in(inlay.glue_gap()),
+        mm_in(inlay.surface_clearance()),
+        v_tool.name()
+    );
+    let id = format!("Inlay {}, pair ID {pair_id}: cut the plug from a file with the same pair ID as the pocket", def.name);
+    let pocket_notes = vec![
+        format!("POCKET BLANK - {}: the job's material. X0 Y0 as the Job Setup says, Z0 on its top", def.name),
+        id.clone(),
+        fit.clone(),
+        format!("Tools in order: the {}", tools(&pocket)),
+    ];
+    let plug_notes = vec![
+        format!(
+            "PLUG BLANK - {}: a second blank, thicker than the plug's {} cut depth. Place it where the job's material goes, \
+             X0 Y0 as the Job Setup says, Z0 on the plug blank's top",
+            def.name,
+            mm_in(inlay.plug_cut_depth())
+        ),
+        id,
+        fit,
+        format!(
+            "The plug is cut mirrored. Trim the blank inside the area cleared round it, {} margin: uncut stock outside it stops \
+             the plug seating. Face down in the pocket, its face stops {} above the pocket floor",
+            mm_in(inlay.margin),
+            mm_in(inlay.glue_gap())
+        ),
+        format!("Tools in order: the {}", tools(&plug)),
+    ];
+    Some(InlayNotes { pair_id, pocket: pocket_notes, plug: plug_notes })
+}
+
+/// Refuses a pocket (female) and a plug (male) toolpath that cut the same shapes but no longer fit
+/// each other: a plug is cut for one pocket depth and V-bit angle, so a pocket edited on its own
+/// leaves the plug stale (it seats higher or lower than its glue gap). A two-blank pair is one
+/// toolpath and can't go stale. Checked over the whole job, so either part's export is refused.
+pub fn inlay_pairs_match(toolpaths: &[ToolpathDef]) -> Result<(), Error> {
+    let part = |d: &ToolpathDef, want: InlayPart| match &d.kind {
+        Kind::Inlay { inlay, params, part, .. } if *part == want => Some((inlay.pocket_depth, params.bit_angle_deg)),
+        _ => None,
+    };
+    for f in toolpaths {
+        let Some((fd, fa)) = part(f, InlayPart::Female) else { continue };
+        for m in toolpaths.iter().filter(|m| m.sketch == f.sketch && m.profiles == f.profiles && m.curves == f.curves) {
+            let Some((md, ma)) = part(m, InlayPart::Male) else { continue };
+            if (fd - md).abs() > 1e-6 || (fa - ma).abs() > 1e-6 {
+                return err(format!(
+                    "{} (pocket) and {} (plug) cut the same shapes but no longer fit: the pocket is {} deep with a {} deg V-bit, \
+                     the plug was made for {} with a {} deg V-bit. Give them the same pocket depth and V-bit, or make one \
+                     V-carve inlay with Part pair",
+                    f.name,
+                    m.name,
+                    mm_in(fd),
+                    fa,
+                    mm_in(md),
+                    ma
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compute a 3D toolpath from its model's height map (design coordinates), with no Job Setup
+/// or boundary sketch to limit it: see [`compute_relief_in`].
 pub fn compute_relief(def: &ToolpathDef, hm: &crate::relief::Heightmap) -> Result<Vec<Operation>, Error> {
+    compute_relief_in(def, hm, &crate::relief::Area::default())
+}
+
+/// Compute a 3D toolpath from its model's height map (design coordinates), its tool's centre
+/// kept inside its machining boundary as `area` resolves it (see [`relief_area`]).
+pub fn compute_relief_in(def: &ToolpathDef, hm: &crate::relief::Heightmap, area: &crate::relief::Area) -> Result<Vec<Operation>, Error> {
     // The tool runs past the body's box, so its edge comes down beside the body and cuts the
     // body's sides to the floor. Its reach (radius and allowance) only touches the body's edge;
     // another radius gives roughing a band of floor wide enough to clear round it.
     let border = |tool: &crate::ops::Tool, allowance: f64| hm.with_border(tool.diameter + allowance.max(0.0) + 2.0 * hm.d);
+    let named = |e: Error| Error(format!("{}: {}", def.name, e.0));
     let mut op = match &def.kind {
-        Kind::Roughing3d(p) => crate::relief::roughing(&border(&p.tool, p.allowance), p),
-        Kind::Finishing3d(p) => crate::relief::finishing(&border(&p.tool, p.allowance), p),
+        Kind::Roughing3d(p) => {
+            let (map, limit) = bounded(border(&p.tool, p.allowance), &p.boundary, area).map_err(named)?;
+            crate::relief::roughing_in(&map, p, limit.as_ref())
+        }
+        Kind::Finishing3d(p) => {
+            let (map, limit) = bounded(border(&p.tool, p.allowance), &p.boundary, area).map_err(named)?;
+            crate::relief::finishing_in(&map, p, limit.as_ref())
+        }
         _ => return err(format!("{} is not a 3D toolpath", def.name)),
     }
-    .map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
+    .map_err(named)?;
     op.name = def.name.clone();
     Ok(vec![op])
+}
+
+/// A 3D toolpath's height map (whose box is the model's area) and its machining boundary: the
+/// map grown at the floor height to cover the boundary, and the boundary (None: the whole map).
+fn bounded(
+    map: crate::relief::Heightmap,
+    boundary: &crate::relief::Boundary,
+    area: &crate::relief::Area,
+) -> Result<(crate::relief::Heightmap, Option<crate::relief::Limit>), Error> {
+    match boundary.limit(area, map.rect())? {
+        None => Ok((map, None)),
+        Some(limit) => Ok((map.covering(limit.bbox()), Some(limit))),
+    }
+}
+
+/// What a 3D toolpath's machining boundary is resolved against: the Job Setup's material, and
+/// for a Sketch boundary its sketch's shapes (read through `run`, `sketch.inspect`).
+pub fn relief_area(
+    def: &ToolpathDef,
+    setup: &crate::setup::Setup,
+    mut run: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, Error>,
+) -> Result<crate::relief::Area, Error> {
+    use crate::relief::BoundaryKind;
+    let material = setup.job.map(|j| [j.x, j.y, j.x + j.width, j.y + j.height]);
+    let sketch = match def.kind.boundary() {
+        Some(b) if b.kind == BoundaryKind::Sketch => {
+            if b.sketch.is_empty() {
+                return err(format!("{}: pick the machining boundary's closed shapes in a sketch", def.name));
+            }
+            let inspected = run("sketch.inspect", serde_json::json!({ "sketch": b.sketch }))
+                .map_err(|e| Error(format!("{}: the boundary sketch '{}': {}", def.name, b.sketch, e.0)))?;
+            check_boundary_sketch(b, &inspected).map_err(|e| Error(format!("{}: the boundary sketch '{}': {}", def.name, b.sketch, e.0)))?;
+            Some(
+                boundary_regions(&inspected, &b.profiles, &b.profile_curves)
+                    .map_err(|e| Error(format!("{}: the boundary sketch '{}': {}", def.name, b.sketch, e.0)))?,
+            )
+        }
+        _ => None,
+    };
+    Ok(crate::relief::Area { material, sketch })
+}
+
+/// A replacement sketch can reuse local curve IDs (`l1`, `l2`, ...). Those IDs alone cannot
+/// establish the same selection when the old or new sketch has multiple profiles.
+pub fn check_boundary_sketch(boundary: &crate::relief::Boundary, inspected: &serde_json::Value) -> Result<(), Error> {
+    let current_count = inspected["profiles"].as_array().map_or(0, Vec::len);
+    if !boundary.profiles.is_empty()
+        && ((boundary.sketch_id.is_some()
+            && boundary.sketch_id != inspected["id"].as_u64()
+            && (boundary.sketch_profile_count != 1 || current_count != 1))
+            || (boundary.sketch_id.is_none() && current_count > 1))
+    {
+        return err("the boundary sketch's selected shapes may have changed: edit the toolpath and pick its profiles again");
+    }
+    Ok(())
+}
+
+/// A boundary sketch's closed shapes (`profiles`, or all of them) in the design's XY, from its
+/// `sketch.inspect` reply.
+pub fn boundary_regions(inspected: &serde_json::Value, profiles: &[usize], profile_curves: &[Vec<String>]) -> Result<Vec<crate::Region>, Error> {
+    let sketch = crate::parse_sketch(&inspected.to_string())?;
+    let Some(plane) = Plane::of_sketch(inspected) else {
+        return err("no world plane");
+    };
+    let resolved = resolve_boundary_profiles(&sketch, profiles, profile_curves)?;
+    let regions = if profiles.is_empty() { crate::sketch_regions(&sketch, 0.05)?.0 } else { crate::picked_regions(&sketch, &resolved, 0.05)? };
+    if regions.is_empty() {
+        return err("it has no closed profiles");
+    }
+    crate::boundary::regions_to_design(regions, plane.origin, plane.x_dir, plane.y_dir)
+}
+
+/// Resolve saved profile picks by curve IDs when available. Indices alone can silently select
+/// another profile after a sketch is reordered. A one-profile sketch may be replaced wholesale
+/// (the existing edit workflow); otherwise an ambiguous edit asks the user to pick again.
+pub fn resolve_boundary_profiles(sketch: &Sketch, profiles: &[usize], profile_curves: &[Vec<String>]) -> Result<Vec<usize>, Error> {
+    if profile_curves.is_empty() {
+        return Ok(profiles.to_vec()); // designs saved before profile identities were recorded
+    }
+    if profile_curves.len() != profiles.len() {
+        return err("the saved boundary selection is incomplete: edit the toolpath and pick its profiles again");
+    }
+    let mut resolved = Vec::with_capacity(profiles.len());
+    for ids in profile_curves {
+        let same = |p: &crate::Profile| p.curves.len() == ids.len() && p.curves.iter().all(|id| ids.contains(id));
+        if let Some(p) = sketch.profiles.iter().find(|p| same(p)) {
+            resolved.push(p.index);
+        } else if profiles.len() == 1 && sketch.profiles.len() == 1 && ids.iter().all(|id| sketch.curves.iter().all(|c| c.id != *id)) {
+            resolved.push(sketch.profiles[0].index);
+        } else {
+            return err("a picked boundary profile changed or was reordered ambiguously: edit the toolpath and pick its profiles again");
+        }
+    }
+    Ok(resolved)
 }
 
 impl Job {
@@ -445,8 +870,15 @@ impl Job {
     }
 }
 
-/// Compute a toolpath made from an image (machine coordinates).
+/// Compute a toolpath made from an image (design coordinates), with no Job Setup or boundary
+/// sketch to limit it: see [`compute_image_in`].
 pub fn compute_image(def: &ToolpathDef, g: &crate::image::Gray) -> Result<Vec<Operation>, Error> {
+    compute_image_in(def, g, &crate::relief::Area::default())
+}
+
+/// Compute a toolpath made from an image (design coordinates), a 3D one's tool centre kept
+/// inside its machining boundary as `area` resolves it.
+pub fn compute_image_in(def: &ToolpathDef, g: &crate::image::Gray, area: &crate::relief::Area) -> Result<Vec<Operation>, Error> {
     let named = |r: Result<Operation, Error>| -> Result<Vec<Operation>, Error> {
         let mut op = r.map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
         op.name = def.name.clone();
@@ -457,11 +889,19 @@ pub fn compute_image(def: &ToolpathDef, g: &crate::image::Gray) -> Result<Vec<Op
     };
     match &def.kind {
         Kind::Roughing3d(p) => match &p.image {
-            Some(img) => named(crate::relief::roughing(&map(img, &p.source, p.tool.diameter)?, p)),
+            Some(img) => {
+                let (hm, limit) =
+                    bounded(map(img, &p.source, p.tool.diameter)?, &p.boundary, area).map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
+                named(crate::relief::roughing_in(&hm, p, limit.as_ref()))
+            }
             None => err(format!("{} is not made from an image", def.name)),
         },
         Kind::Finishing3d(p) => match &p.image {
-            Some(img) => named(crate::relief::finishing(&map(img, &p.source, p.tool.diameter)?, p)),
+            Some(img) => {
+                let (hm, limit) =
+                    bounded(map(img, &p.source, p.tool.diameter)?, &p.boundary, area).map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
+                named(crate::relief::finishing_in(&hm, p, limit.as_ref()))
+            }
             None => err(format!("{} is not made from an image", def.name)),
         },
         Kind::PhotoVcarve(p) => named(crate::image::photo_vcarve(g, p)),
@@ -598,6 +1038,9 @@ pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate
     let mut def = def.clone();
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
+        if let Kind::Inlay { clear_tool: Some(ct), .. } = &mut def.kind {
+            crate::library::feeds_for_job(ct, &lib, setup);
+        }
     }
     def
 }
@@ -617,19 +1060,25 @@ pub fn rebuild(
     use crate::setup::Side;
     let detail = setup.job.map_or(1.0, |j| j.resolution.detail());
     let def = &with_model_gap(&with_detail(&with_job_feeds(def, meta, setup), detail), setup);
+    if matches!(def.kind, Kind::Rounding(_) | Kind::RotaryRelief(_)) {
+        return err("this stock-aware rotary path is rebuilt by its dedicated post");
+    }
     if let Some(place) = def.kind.image() {
+        crate::sides::side_job(&def.name, def.kind.cut_side(), true, setup)?;
         let key = crate::image::image_key(&place.image);
         let Some(g) = crate::image::kept_image(meta, &key) else {
             return err(format!("{}: the image '{}' isn't kept in the design; run the toolpath's command again to read it", def.name, place.image));
         };
-        return Ok((compute_image(def, &g)?, Side::One));
+        let area = relief_area(def, setup, &mut run)?;
+        return Ok((compute_image_in(def, &g, &area)?, Side::One));
     }
     if let Some((src, tool_d)) = def.kind.relief() {
+        let turn = crate::sides::side_job(&def.name, src.side, false, setup)?;
         let key = format!("{}|{}|{}", def.sketch, serde_json::to_string(src).unwrap_or_default(), tool_d);
         let mut hm = match models.get(&key) {
             Some(hm) => hm.clone(),
             None => {
-                let hm = crate::relief::read_body(src, &def.sketch, tool_d, meta, &mut run)
+                let hm = crate::sides::read_body(src, &def.sketch, tool_d, meta, &mut run)
                     .map_err(|e| Error(format!("{} ({}): {}", def.name, def.sketch, e.0)))?
                     .map;
                 models.insert(key, hm.clone());
@@ -639,7 +1088,8 @@ pub fn rebuild(
         // The Job Setup's model position lowers the model in the material.
         let gap = crate::setup::gap_for_map(&hm, src.top_offset, setup);
         crate::setup::lower_model(&mut hm, gap);
-        return Ok((compute_relief(def, &hm)?, Side::One));
+        let area = relief_area(def, setup, &mut run)?;
+        return crate::sides::relief_ops_in(def, &hm, turn.as_ref(), &area);
     }
     let inspected = run("sketch.inspect", serde_json::json!({ "sketch": def.sketch }))?;
     let sketch = crate::parse_sketch(&inspected.to_string()).map_err(|e| Error(format!("{}: {e}", def.name)))?;
@@ -711,7 +1161,9 @@ pub fn sources_fingerprint(
     mut run: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, Error>,
 ) -> Result<String, Error> {
     let gone = |e: Error| if is_gone(&e.0) { Ok("missing".to_string()) } else { Err(e) };
-    let source = if def.kind.image().is_some() {
+    let source = if matches!(def.kind, Kind::Rounding(_) | Kind::RotaryRelief(_)) {
+        "stock-owned rotary path".to_string()
+    } else if def.kind.image().is_some() {
         "image".to_string()
     } else {
         let body = def.kind.relief().is_some();
@@ -728,6 +1180,22 @@ pub fn sources_fingerprint(
                 s
             }
         }
+    };
+    // A 3D toolpath's boundary sketch: editing it moves the toolpath too.
+    let source = match def.kind.boundary().filter(|b| b.kind == crate::relief::BoundaryKind::Sketch) {
+        Some(b) => {
+            let key = format!("sketch|{}", b.sketch);
+            let s = match seen.get(&key) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = run("sketch.inspect", serde_json::json!({ "sketch": b.sketch })).map(|s| sketch_source(&s)).or_else(gone)?;
+                    seen.insert(key, s.clone());
+                    s
+                }
+            };
+            format!("{source}|boundary {s}")
+        }
+        None => source,
     };
     let st = serde_json::json!({ "job": setup.job, "machine": setup.machine });
     Ok(fnv_hex(&format!("{source}|{st}")))

@@ -103,7 +103,7 @@ fn a_tool_without_a_number_is_never_given_another_tool_s_number() {
 }
 
 #[test]
-fn setup_is_found_in_a_large_reply_without_parsing_all_of_it() {
+fn setup_uses_only_the_exact_metadata_key() {
     let s = Setup {
         job: Some(JobSetup { width: 123.0, ..JobSetup::default() }),
         machine: None,
@@ -113,9 +113,25 @@ fn setup_is_found_in_a_large_reply_without_parsing_all_of_it() {
         machine_name: None,
         library: None,
     };
-    let reply = serde_json::json!({ "metadata": { "org.carvepath.images-1-0": { "z": "x".repeat(100_000) }, setup::METADATA_KEY: s } }).to_string();
-    assert_eq!(setup::stored_in_reply(&reply), s);
-    assert_eq!(setup::stored_in_reply("{}"), Setup::default());
+    let metadata = serde_json::json!({
+        "org.carvepath.images-1-0": { "z": "x".repeat(100_000) },
+        "org.carvepath.job": {"toolpaths":[{"name":setup::METADATA_KEY}], "seconds":{setup::METADATA_KEY:1}},
+        setup::METADATA_KEY: s
+    });
+    assert_eq!(setup::stored(&metadata).unwrap(), s);
+    assert_eq!(setup::stored(&serde_json::json!({})).unwrap(), Setup::default());
+}
+
+#[test]
+fn invalid_stored_setup_cannot_be_rewritten_as_defaults() {
+    use serde_json::json;
+    for broken in
+        [json!(null), json!([]), json!({"job":{"width":0}}), json!({"machine":{"wrap_diameter":"bad"}}), json!({"machine":{"wrap_diameter":0}})]
+    {
+        let metadata = json!({setup::METADATA_KEY:broken});
+        assert!(setup::stored(&metadata).is_err());
+        assert!(carvepath_engine::job::Job::from_metadata(&metadata).is_err());
+    }
 }
 
 #[test]

@@ -9,3 +9,6 @@ CLAUDE.md
 
 # Local sample files (third-party tool databases); never committed
 samples/
+
+# Python bytecode from running tools/
+__pycache__/

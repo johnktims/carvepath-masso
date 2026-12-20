@@ -1357,6 +1357,149 @@ impl Default for InlayParams {
     }
 }
 
+/// The plug fits the pocket as follows (k = tan of the V-bit's half angle). The pocket at depth z
+/// below its surface is the shape inset by k·z. The plug's background is V-carved from
+/// `start_depth` down, so the plug, at depth y below its blank's top, is the mirrored shape offset
+/// by k·(y - start_depth). Turned over and pushed in until its face (the blank's top) is
+/// `start_depth` deep, its section at pocket depth z is the shape inset by k·z: the same as the
+/// pocket's, at every depth. So the plug's face stops `pocket_depth - start_depth` above the
+/// pocket's floor (the glue gap), and its carved floor, `start_depth + male_depth` down its blank,
+/// stays `male_depth` above the pocket's surface (the surface clearance, planed off later).
+impl InlayParams {
+    /// The settings that give a glue gap `glue` under the plug's face and a surface clearance
+    /// `surface` between the plug's carved floor and the pocket's surface.
+    pub fn from_gaps(pocket_depth: f64, glue: f64, surface: f64, margin: f64) -> Self {
+        InlayParams { pocket_depth, start_depth: pocket_depth - glue, male_depth: surface, margin }
+    }
+    /// Gap between the plug's face and the pocket's floor, mm.
+    pub fn glue_gap(&self) -> f64 {
+        self.pocket_depth - self.start_depth
+    }
+    /// Gap between the plug's carved floor (its backing) and the pocket's surface, mm.
+    pub fn surface_clearance(&self) -> f64 {
+        self.male_depth
+    }
+    /// How deep the plug's cut reaches below its blank's top, mm: the plug blank must be thicker.
+    pub fn plug_cut_depth(&self) -> f64 {
+        self.start_depth + self.male_depth
+    }
+    /// Margin that lets the plug's walls reach the full surface clearance all round, mm: the
+    /// V-bit carves the background from both the plug and the margin's edge.
+    pub fn full_margin(&self, bit_angle_deg: f64) -> f64 {
+        2.0 * self.male_depth * (bit_angle_deg.to_radians() / 2.0).tan()
+    }
+
+    /// Why an inlay with these settings, V-bit and clearing tool can't be cut to fit, else the
+    /// warnings worth writing into its files. `checked_reach`: refuse depths the V-bit's cone
+    /// can't reach (only when its diameter is known, from the Tool Database). A known cutting
+    /// length is a separate limit for both selected cutters. Reach applies only to the blank(s)
+    /// this toolpath emits; an older Female or Male may retain unused opposite-role settings.
+    pub fn check(
+        &self,
+        base: &crate::Params,
+        v_tool: &Tool,
+        clear_tool: Option<&Tool>,
+        checked_reach: bool,
+        part: crate::job::InlayPart,
+    ) -> Result<Vec<String>, Error> {
+        let f = |v: f64| fmt_num(v);
+        let ok = |v: f64| v.is_finite();
+        if !(ok(self.pocket_depth) && ok(self.start_depth) && ok(self.male_depth) && ok(self.margin)) {
+            return err("inlay: the depths, gaps and margin must be numbers");
+        }
+        if self.pocket_depth <= 0.0 {
+            return err("inlay: the pocket depth must be more than 0");
+        }
+        let glue = self.glue_gap();
+        if glue <= 0.0 || self.start_depth <= 0.0 {
+            return err(format!(
+                "inlay: the glue gap ({} mm) must be more than 0 and less than the pocket depth ({} mm)",
+                f(glue),
+                f(self.pocket_depth)
+            ));
+        }
+        if self.male_depth <= 0.0 {
+            return err("inlay: the surface clearance (the plug's depth below its face) must be more than 0");
+        }
+        if self.margin < 0.0 {
+            return err("inlay: the margin can't be negative");
+        }
+        if v_tool.tip_diameter > 0.0 {
+            return err(format!("inlay: the {} has a flat tip; the pocket and plug only match with a pointed V-bit", v_tool.name()));
+        }
+        // The deepest point of each part's cut, and the cone's widest cutting circle there.
+        let k = (base.bit_angle_deg.to_radians() / 2.0).tan();
+        let cuts = [
+            ("pocket", self.pocket_depth, part != crate::job::InlayPart::Male),
+            ("plug", self.plug_cut_depth(), part != crate::job::InlayPart::Female),
+        ];
+        if checked_reach && v_tool.diameter > 0.0 {
+            let reach = v_tool.diameter / 2.0 / k;
+            for (role, depth, emitted) in cuts {
+                if emitted && depth > reach + 1e-9 {
+                    return err(format!(
+                        "inlay: the {role} is cut {} mm deep, but the {} ({} mm across) only cuts {} mm deep: \
+                         use a wider V-bit or less depth",
+                        f(depth),
+                        v_tool.name(),
+                        f(v_tool.diameter),
+                        f(reach)
+                    ));
+                }
+            }
+        }
+        for (tool, role) in [(v_tool, "V-bit"), (clear_tool.unwrap_or(v_tool), "clearing end mill")] {
+            if role == "clearing end mill" && clear_tool.is_none() {
+                continue;
+            }
+            if tool.flute_length > 0.0 {
+                for (blank, depth, emitted) in cuts.into_iter().rev() {
+                    if emitted && depth > tool.flute_length + 1e-9 {
+                        return err(format!(
+                            "inlay: the {blank} cuts {} mm deep, but the selected {role} {} has only {} mm of cutting length: use a longer cutter or less depth",
+                            f(depth),
+                            tool.name(),
+                            f(tool.flute_length)
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(ct) = clear_tool {
+            if ct.kind != ToolKind::EndMill {
+                return err(format!("inlay: the clearing tool must be a flat end mill, not a {:?} ({})", ct.kind, ct.name()));
+            }
+            if ct.number.is_some() && ct.number == v_tool.number {
+                return err(format!(
+                    "inlay: the clearing end mill {} and V-bit {} both use T{}; give these distinct physical cutters different tool numbers",
+                    ct.name(),
+                    v_tool.name(),
+                    ct.number.unwrap_or_default()
+                ));
+            }
+            if base.flat_tool_diameter > 0.0 && base.floor_ridge + 1e-9 >= glue {
+                return err(format!(
+                    "inlay: the floor ridge ({} mm) must be less than the glue gap ({} mm), or ridges left on the \
+                     pocket's floor could hold the plug up",
+                    f(base.floor_ridge),
+                    f(glue)
+                ));
+            }
+        }
+        let mut warnings = Vec::new();
+        let full = self.full_margin(base.bit_angle_deg);
+        if self.margin + 1e-9 < full {
+            warnings.push(format!(
+                "inlay margin {} mm is under {} mm: near the margin's edge the plug's walls stop short of the full surface \
+                 clearance (it still fits, with less to plane off there)",
+                f(self.margin),
+                f(full)
+            ));
+        }
+        Ok(warnings)
+    }
+}
+
 fn bbox(regions: &[Region]) -> (f64, f64, f64, f64) {
     regions
         .iter()
@@ -1364,10 +1507,9 @@ fn bbox(regions: &[Region]) -> (f64, f64, f64, f64) {
         .fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, q| (b.0.min(q[0]), b.1.min(q[1]), b.2.max(q[0]), b.3.max(q[1])))
 }
 
-/// The male plug's background: a margin rectangle around the mirrored shapes,
-/// less the shapes; the shapes' holes (counters) are background too. The
-/// mirror is about the shapes' vertical centre line, so the plug lies where
-/// the pocket is.
+/// Spacing of the points along the plug's margin box, mm: as a sketch's outlines are sampled.
+const INLAY_BOX_STEP: f64 = 0.15;
+
 /// Room between the pocket and the plug when one toolpath cuts both, mm.
 pub const INLAY_PLUG_GAP: f64 = 10.0;
 
@@ -1385,11 +1527,33 @@ pub fn shift_x(ops: &mut [Operation], dx: f64) {
     }
 }
 
+/// The box the plug's background is cleared in, [x0, y0, x1, y1] (where the plug lies before any
+/// shift): the shapes' box grown by `margin`. The plug blank must be trimmed inside it.
+pub fn inlay_plug_box(regions: &[Region], margin: f64) -> [f64; 4] {
+    let (x0, y0, x1, y1) = bbox(regions);
+    [x0 - margin, y0 - margin, x1 + margin, y1 + margin]
+}
+
+/// The male plug's background: a margin rectangle around the mirrored shapes,
+/// less the shapes; the shapes' holes (counters) are background too. The
+/// mirror is about the shapes' vertical centre line, so the plug lies where
+/// the pocket is.
 pub fn inlay_male_regions(regions: &[Region], margin: f64) -> Vec<Region> {
     let (x0, y0, x1, y1) = bbox(regions);
     let cx = (x0 + x1) / 2.0;
     let mirror = |l: &Vec<P2>| -> Vec<P2> { l.iter().rev().map(|q| [2.0 * cx - q[0], q[1]]).collect() };
-    let rect = vec![[x0 - margin, y0 - margin], [x1 + margin, y0 - margin], [x1 + margin, y1 + margin], [x0 - margin, y1 + margin]];
+    let corners = [[x0 - margin, y0 - margin], [x1 + margin, y0 - margin], [x1 + margin, y1 + margin], [x0 - margin, y1 + margin]];
+    // Sampled along its sides as a sketch's outline is, so the V-bit's centre line (from the
+    // outline's points) follows the box's sides and reaches into its corners.
+    let mut rect = Vec::new();
+    for i in 0..4 {
+        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+        let n = (((b[0] - a[0]).hypot(b[1] - a[1])) / INLAY_BOX_STEP).ceil().max(1.0) as usize;
+        rect.extend((0..n).map(|j| {
+            let t = j as f64 / n as f64;
+            [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+        }));
+    }
     let mut out = vec![Region { outer: rect, holes: regions.iter().map(|r| mirror(&r.outer)).collect() }];
     for r in regions {
         for h in &r.holes {
@@ -1408,25 +1572,81 @@ pub fn inlay(
     v_tool: &Tool,
     clear_tool: Option<&Tool>,
 ) -> Result<(Vec<Operation>, Vec<Operation>), Error> {
+    inlay_with_female_floor(regions, ip, base, v_tool, clear_tool, true)
+}
+
+/// A saved standalone female or one-blank inlay keeps its former pocket path. The denser floor
+/// is specifically for a new two-blank Pair, where a ridge can hold the plug above its glue gap.
+pub fn inlay_with_female_floor(
+    regions: &[Region],
+    ip: &InlayParams,
+    base: &crate::Params,
+    v_tool: &Tool,
+    clear_tool: Option<&Tool>,
+    dense_female_floor: bool,
+) -> Result<(Vec<Operation>, Vec<Operation>), Error> {
     if !(ip.pocket_depth > 0.0 && ip.start_depth >= 0.0 && ip.start_depth < ip.pocket_depth && ip.male_depth > 0.0 && ip.margin >= 0.0) {
         return err("inlay: need pocket depth > start depth ≥ 0, a positive male depth and a margin ≥ 0");
     }
+    // Both parts are carved exactly enough to match: no ridge left on a floor where a band of
+    // V-bit passes was skipped (one would hold the plug up), and the bit's centre line carried
+    // into every sharp corner (else the pocket's corners and the plug's face at the pocket's
+    // inside corners are left a little full).
+    let exact = crate::Exactness { dense_floor_bands: true, sharp_corners: true };
     let fp = crate::Params { max_depth: ip.pocket_depth, ..*base };
-    let female = crate::vcarve_regions(regions, &fp)?;
+    let female = if dense_female_floor { crate::vcarve_regions_with(regions, &fp, exact)? } else { crate::vcarve_regions(regions, &fp)? };
     let female_ops = vcarve_operations(&female, &fp, v_tool, clear_tool, "Inlay pocket (female)");
 
-    let mp = crate::Params { max_depth: ip.male_depth, ..*base };
+    // The plug's background is V-carved as if its blank's top were `start_depth` down. Its
+    // clearing goes down from the real top, in layers over the whole depth (with the stepdown),
+    // ramping in from the top: material above the start depth is still there.
+    let single = crate::Params { max_depth: ip.male_depth, stepdown: 0.0, ..*base };
     let male_regions = inlay_male_regions(regions, ip.margin);
-    let male = crate::vcarve_regions(&male_regions, &mp)?;
-    let mut male_ops = vcarve_operations(&male, &mp, v_tool, clear_tool, "Inlay plug (male)");
-    for op in &mut male_ops {
-        for pass in &mut op.passes {
-            for m in &mut pass.moves {
-                m.to[2] -= ip.start_depth;
-            }
+    let mut male = crate::vcarve_regions_with(&male_regions, &single, exact)?;
+    let full = crate::Params { max_depth: ip.plug_cut_depth(), ..*base };
+    let layers = if base.stepdown > 0.0 { (full.max_depth / base.stepdown).ceil().max(1.0) as usize } else { 1 };
+    let floor_loops: Vec<Vec<[f64; 3]>> = std::mem::take(&mut male.clearing);
+    for k in 1..=layers {
+        let z = -full.max_depth * k as f64 / layers as f64;
+        for l in &floor_loops {
+            male.clearing.push(l.iter().map(|q| [q[0], q[1], z]).collect());
         }
     }
+    for pass in &mut male.passes {
+        for q in pass.iter_mut() {
+            q[2] -= ip.start_depth;
+        }
+    }
+    let male_ops = vcarve_operations(&male, &full, v_tool, clear_tool, "Inlay plug (male)");
     Ok((female_ops, male_ops))
+}
+
+/// An identifier of a pair's cut: the same for a pocket and a plug made together from the same
+/// shapes and settings, different once either's cutting moves change. Written in both files, so a
+/// plug cut later can be checked against the pocket already cut.
+pub fn inlay_pair_id(pocket: &[Operation], plug: &[Operation], ip: &InlayParams, bit_angle_deg: f64) -> String {
+    // FNV-1a over the settings and every cutting move, to the micrometre.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |v: f64| {
+        let q = (v * 1000.0).round() as i64;
+        for b in q.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for v in [ip.pocket_depth, ip.start_depth, ip.male_depth, ip.margin, bit_angle_deg] {
+        eat(v);
+    }
+    for o in pocket.iter().chain(plug) {
+        eat(o.tool.diameter);
+        for m in o.passes.iter().flat_map(|p| &p.moves) {
+            eat(m.to[0]);
+            eat(m.to[1]);
+            eat(m.to[2]);
+        }
+        eat(-1.0e6); // between operations
+    }
+    format!("{:08X}", (h ^ (h >> 32)) as u32)
 }
 
 // -------------------------------------------------------------------- job ----
@@ -1492,6 +1712,41 @@ fn comment_text(text: &str) -> String {
     text.replace(['(', ')'], "").replace(['\n', '\r'], " ")
 }
 
+fn startup(out: &mut Out, post: &crate::setup::Post) {
+    let inch = post.units == crate::setup::Units::Inch;
+    let units = if inch { "G20" } else { "G21" };
+    if post.syntax.one_code_per_line {
+        out.line(units);
+        out.line("G90");
+    } else {
+        out.line(&format!("{units} G90 G17"));
+    }
+    for code in post.syntax.start_codes {
+        out.line(code);
+    }
+}
+
+mod rotary;
+pub use rotary::{Wrapped, fits_one_turn, self_overlap, wrapped_program, wrapped_tool_keys};
+mod rounding;
+pub use rounding::{RoundingParams, RoundingPlan, rounding_plan, rounding_program, square_radius};
+mod rotary_relief;
+pub use rotary_relief::{RadiusGrid, RotaryReliefParams, rotary_relief_program, rotary_relief_sample};
+
+/// The stop for a manual tool change: what to load and where to re-zero Z (`rezero`), then M0.
+fn change_pause(out: &mut Out, tool: &str, rezero: &str) {
+    let msg = format!("change to the {tool}, re-zero Z on the {rezero}, then resume");
+    match out.syntax.pause {
+        // The comment, as GRBL programs have always had it.
+        crate::setup::Pause::MsgM0 => {
+            out.comment(&format!("==== {msg} ===="));
+            out.line("M0");
+        }
+        // Shown on the screen, where a comment wouldn't be.
+        _ => out.pause(&msg),
+    }
+}
+
 /// Start the spindle (or change its speed) and give it time to reach speed, as the Machine Setup
 /// says: a pause for the operator, a dwell, or nothing.
 fn spindle_on(out: &mut Out, rpm: f64, post: &crate::setup::Post) {
@@ -1531,10 +1786,12 @@ pub fn job_gcode_notes(ops: &[Operation], title: &str, post: &crate::setup::Post
     let zero = match post.z_zero {
         ZZero::Surface => "top of stock",
         ZZero::Bed => "machine bed",
+        ZZero::Axis => "cylinder axis",
     };
     let rezero = match post.z_zero {
         ZZero::Surface => "stock top",
         ZZero::Bed => "machine bed",
+        ZZero::Axis => "cylinder axis",
     };
     let ops: Vec<&Operation> = ops.iter().filter(|o| only_tool.is_none_or(|t| o.tool.name() == t)).collect();
     let mut out = Out { g: String::new(), syntax: &post.syntax, n: 0 };
@@ -1555,13 +1812,7 @@ pub fn job_gcode_notes(ops: &[Operation], title: &str, post: &crate::setup::Post
         let depth = if inch { format!("{:.4} in", deepest / 25.4) } else { format!("{deepest:.3} mm") };
         out.comment(&format!("{} - {}, deepest {depth}", o.name, o.tool.name()));
     }
-    let units = if inch { "G20" } else { "G21" };
-    if post.syntax.one_code_per_line {
-        out.line(units);
-        out.line("G90");
-    } else {
-        out.line(&format!("{units} G90 G17"));
-    }
+    startup(&mut out, post);
     out.line(&format!("G0 Z{safe}"));
     if let Some(h) = post.home {
         out.line(&format!("G0 X{:.4} Y{:.4}", u(h[0]), u(h[1])));
@@ -1585,16 +1836,7 @@ pub fn job_gcode_notes(ops: &[Operation], title: &str, post: &crate::setup::Post
                 out.line(&format!("G0 Z{safe}"));
                 out.line("M5");
                 if post.tool_change == ToolChange::Pause {
-                    let msg = format!("change to the {name}, re-zero Z on the {rezero}, then resume");
-                    match post.syntax.pause {
-                        // The comment, as GRBL programs have always had it.
-                        crate::setup::Pause::MsgM0 => {
-                            out.comment(&format!("==== {msg} ===="));
-                            out.line("M0");
-                        }
-                        // Shown on the screen, where a comment wouldn't be.
-                        _ => out.pause(&msg),
-                    }
+                    change_pause(&mut out, &name, rezero);
                 }
             }
             // The machine's tool number from the library. A tool not in the library has none: a

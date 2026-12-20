@@ -1,4 +1,6 @@
-# Carvepath
+# Carvepath for Onefinity MASSO
+
+This fork adds Onefinity MASSO and rotary CAM work to [Carvepath](https://github.com/CAMCarve/Carvepath). Download both plugins together from the carvepath-plugins artifact on a successful [CI run](https://github.com/johnktims/carvepath-masso/actions/workflows/ci.yml). The release links below install upstream builds.
 
 Cut your [SolidCraft](https://github.com/tangency-labs/solidcraft) designs on a CNC router: set up
 the job and tools, add toolpaths, and export G-code. Carvepath is a pair of SolidCraft plugins; the
@@ -84,6 +86,19 @@ whose sketch is on the underside (facing down) cuts side 2. Export writes a set 
 side, with side 2 mirrored for the flip. It also warns, at the top of a side's first file, when a
 toolpath cuts into the bed or runs off the material.
 
+3D Roughing and 3D Finishing have a **Side** setting instead, since a body has no sketch to face
+down. Side 1 (the default, and every 3D toolpath made before) machines the body from above, as
+always. Side 2, on a double-sided job, machines the body's underside: model the bottom relief in
+place with its carved face turned down (a separate body, or the same body as the top relief), and
+Carvepath reads it from below. Its face toward side 2 sits on the material's underside less the Top
+offset, and the Job Setup's model position counts from that face, as side 1's counts from the top.
+The path is worked out on the material as it lies turned over, so side 2 climbs just as side 1
+does; it goes only in the side 2 files, mirrored for the flip, and its drawing is on the
+underside. Side 2 is refused, with nothing saved or exported, on a single-sided job or one without
+a Job Setup, on a wrapped job, for an image relief, and for a body whose underside is flat (a relief
+left face up). Nothing machines undercuts: each side reaches only what its face sees. A design with
+a side 2 3D toolpath can't be exported by an earlier Carvepath, which would cut it as side 1.
+
 Toolpaths are always defined in design coordinates with Z0 on the face they cut, so changing the
 setup never means redoing them.
 
@@ -147,13 +162,13 @@ image. The toolpath is kept in the design and drawn as a 3D sketch.
 | Cut | Chamfer | Sketch | A bevel along an edge with a V-bit |
 | Cut | Thread Milling | Sketch | Internal or external threads on circles |
 | Carve | V-carve | Sketch | Letters and shapes with a V-bit, depth from the shape's width; optional flat-floor clearing with an end mill |
-| Carve | Inlay | Sketch | A V-carved pocket and its mirrored plug, sized to fit each other |
+| Carve | Inlay | Sketch | A V-carved pocket and its mirrored plug, sized to fit each other, on one blank or two ([Inlay](#inlay)) |
 | Carve | Quick Engrave | Sketch | Along the lines, with an optional fill |
 | Carve | Fluting | Sketch | Along open lines, ramped in and out |
 | Carve | Prism | Sketch | Bevelled, faceted letters and shapes |
 | Carve | Photo V-carve | Image | V-bit grooves whose width shades a photo |
-| Relief | 3D Roughing | Body or image | Z-level clearing down to a mesh, solid or grayscale relief, leaving an allowance |
-| Relief | 3D Finishing | Body or image | Raster passes over the surface; an image is a relief, white high and black deep |
+| Relief | 3D Roughing | Body or image | Z-level clearing or angled raster lines level by level, leaving an allowance; a body from either side of a double-sided job |
+| Relief | 3D Finishing | Body or image | Raster passes over the surface at any angle; an image is white high and black deep; a body from either side of a double-sided job |
 
 Every toolpath form is laid out the same way:
 
@@ -170,8 +185,83 @@ Every toolpath form is laid out the same way:
 5. **Customizable Tool Settings**: the tool's sizes, speeds and feeds, filled from the library;
    change one to override it for this toolpath. Click the heading to fold it away.
 
+### Machining boundary (3D Roughing and 3D Finishing)
+
+**Machining boundary** sets where a 3D toolpath's tool centre may go:
+
+- **Model** (the default): the model's box, grown by the tool's border so its edge can come down
+  beside the model, and never past the material when there is a Job Setup. A relief that fills its
+  blank stays on the blank.
+- **Material**: the whole blank. Outside the model's box the surface is the model's floor, so the
+  blank is cleared down to it.
+- **Sketch shapes**: closed profiles of one sketch, picked in the view under **Boundary shapes**.
+  Their holes are left uncut. With a Job Setup, the selected area stays inside the material even
+  when the sketch or a positive offset extends past the blank.
+
+**Boundary offset** (in the job's units) grows the area when positive and shrinks it when
+negative; grown corners are rounded. Finishing splits straight or angled raster lines and their
+perimeter sweeps at the boundary and goes up to clearance between separate areas, so no cutting
+move leaves it. Z-level roughing keeps its centre about one and a half model samples (a few tenths
+of a millimetre) inside the boundary, which finishing then reaches. Raster roughing also clips its
+rows and perimeter sweeps and lifts before a link leaves the area. A boundary that leaves nothing
+to machine (shapes off the model, or an offset that
+removes the area) is refused, and so is its export. Editing the boundary sketch shows the toolpath
+as **Changed: Redraw**, and export follows the sketch as it is. Toolpaths made before this setting
+read as Model with no offset, and export as before when the model sits inside its material.
+
+**3D Roughing › Strategy** is **Z level** (the default: loops round what stands above each level,
+ramping in) or **Raster**: at each level, a step-down apart, back-and-forth lines at **Raster
+angle** that follow the model wherever it stands above the level, which suits shallow reliefs.
+A raster line is cut only where that level takes material off, so no move cuts deeper than one
+step-down; line ends a tool diameter apart or less are joined, and elsewhere the tool lifts to
+safe Z. Raster runs start with a straight plunge of at most one step-down (no ramp). **3D
+Finishing › Raster angle** turns the raster, to run along the grain: X lines run at that angle
+from X, Y lines 90° more. Toolpaths made before these settings keep Z level roughing and axis
+rasters, and their G-code is unchanged.
+
 Lengths and feeds are in the Job Setup's units. G-code uses the library's tool number in
 `T.. M6` changes and names the tool in its comments. A Vectric `.vtdb` importer is planned.
+
+### Inlay
+
+An inlay is a V-carved **pocket** and a mirrored **plug** cut with the same V-bit, so the plug's
+walls meet the pocket's when it is glued in face down. Its settings, as Vectric's Inlay form names
+them:
+
+- **Pocket depth**: how deep the pocket is cut.
+- **Glue gap**: the gap left between the plug's face and the pocket's floor. More than 0 and less
+  than the pocket depth, and more than the floor ridge: the plug's face seats pocket depth − glue
+  gap down in the pocket.
+- **Surface clearance**: how far the plug stands proud once seated, to plane off. The plug is cut
+  pocket depth − glue gap + surface clearance deep in its blank.
+- **Margin**: the area cleared round the plug. Under 2 × surface clearance × tan(half the bit's
+  angle) the plug's walls stop short near its edge, and its files say so.
+- **Clearing tool**: a Tool Database end mill (its number goes in the `T.. M6`), or **None** and a
+  diameter, loaded by hand. Clearing comes before the V-bit, in layers of the stepdown, ramping in
+  from each blank's top.
+
+**Part** picks what is cut:
+
+- **Pair** (the default): the pocket in the job's material, the plug from a **second blank** put
+  where the job's material goes. Export writes each blank's own files, never both in one: `1 Inlay
+  1 - pocket blank.nc`, `2 Inlay 1 - plug blank.nc` (or one file per blank for the whole job). Each
+  file says which blank it cuts, how thick the plug blank must be, the fit and the tools, and
+  carries the pair's **pair ID**: a pocket and a plug fit when their IDs match. The ID changes when
+  anything in the cut does, so a plug from an earlier version of the pair is easy to spot. Zero Z
+  on each blank's top; a pair needs Z zero on the material surface and a single-sided job.
+- **Both**: pocket and plug in the job's material, the plug beside the pocket.
+- **Female** (the pocket only) or **Male** (the plug only): older designs made the pair as two
+  toolpaths like this. Export refuses them once they no longer fit each other (another pocket depth
+  or V-bit angle on the same shapes).
+
+What can't fit is refused before any file is written: a glue gap of 0 or as deep as the pocket, a
+floor ridge as high as the glue gap, a Tool Database V-bit too short for the plug's depth, a
+flat-tipped V-bit, a clearing tool that isn't an end mill, or an inlay that cuts through the job's
+material. Trim the plug blank inside its cleared margin before gluing.
+
+Older designs and scripts keep working: their start depth and plug depth read as glue gap = pocket
+depth − start depth and surface clearance = plug depth, the same cut, and the form shows the gaps
+once reopened. An older Export G-code plugin refuses a Pair rather than mix its blanks.
 
 ## Laser cutting (experimental)
 
@@ -264,6 +354,195 @@ corners are written as arcs (G2/G3, helical when the tool ramps down), not as ma
 After each spindle start the program pauses (M0) with a message until you press Continue, since the
 controller can't tell when the spindle is up to speed; Machine Setup › Spindle start can wait a set
 time (G4) instead, or go straight on.
+
+### Offline MASSO wrapped Profiles, Pockets and single open Quick Engrave
+
+Install **both** packages from this revision together. Rotary jobs use a tagged toolpath
+list so planar-only exporters refuse them. Early experimental rotary saves lack this
+protection. Reapply Machine Setup with the wrap diameter and save them again using this
+build before sharing within the project. Keep the wrap diameter at zero for planar jobs.
+Existing designs without this setting open as planar.
+
+1. In Job Setup choose single sided, lower left without offset. Surface Z0 remains the
+   default. After Machine Setup has a valid wrap, reopen Job Setup to select Cylinder axis
+   Z0 for already round stock: cutting Z is
+   radius minus depth, clearance is radius plus the clearance gap, and each tool-change
+   cue names the axis datum. An axis-zero design requires a valid MASSO wrap and cannot
+   be changed to planar until surface Z0 is restored. An older exporter refuses the new
+   datum rather than posting a surface-zero program. Establishing the physical axis
+   work zero is the operator's responsibility; it has not been verified on hardware.
+   Enter the cylinder's length as the size along its axis (width along X, height along Y).
+   Thickness limits radial cut depth.
+2. In Machine Setup select Masso, manual tool change and Return home off. Enter a positive
+   **MASSO wrap diameter** in the job's units and choose the **MASSO cylinder axis**. Set
+   clearance and optional plunge gap above the surface. The rotary post skips planar home
+   positions and assumes the first tool is already loaded and the cylinder lies along that axis.
+   The sheet's other size becomes one turn, π × diameter, and follows the diameter: Job
+   Setup shows it, ignores a typed value, and Draw the material draws the one-turn sheet
+   with its two seam lines (its edges around the cylinder) running past both ends.
+   Changing the diameter marks existing toolpaths **Changed: Redraw**.
+3. Create router Profiles and Pockets, or create one Quick Engrave from selected open sketch
+   curves. Wrapped Quick Engrave requires **Fill: none**, a flat end mill and a positive depth
+   within one tool pass. Its strokes may cross the seam without a retract within a stroke. Pick
+   only the intended lines in the sketch; closed, mixed or unsupported curves are refused.
+   A Quick Engrave must be the design's only wrapped toolpath. Any other unsupported toolpath
+   refuses the whole design before a file is written, even when only Profiles are selected.
+   Use Export G-code. A single Profile or Pocket has a cylinder-path preview tied to the
+   posted motion. Multi-operation jobs and Quick Engrave keep their flat drawing. The
+   time estimate remains planar; check output offline.
+
+For **Round Square Stock**, set the target diameter in Machine Setup and select Cylinder axis
+Z0 in Job Setup. Enter the measured side of the centered square blank in the Round Square Stock
+form; Job Setup thickness must match that side. Keep this as the only toolpath, with a flat end
+mill and a pass depth no greater than 2 mm. The whole entered axial length is the useful cut
+length; exclude ends and workholding from it. The rounding post treats Machine Setup's Safe Z
+as a gap **above the original square's corners**: a 45 mm square needs Z36.819805 or higher for
+a 5 mm gap, even when the target diameter is 40 mm. Every axial or A index first retracts there.
+It times feed indexes at that clearance radius and refuses an overly wide stepover. The drawing
+samples final axial passes on the target cylinder; it is a placement preview, not a removal or
+workholding check. Editing the stock or setup and using Redraw changed regenerates that drawing;
+Export G-code always rebuilds the full path. This workflow has offline analytic and SolidCraft
+checks, but no native VCarve NC or physical clearance verification.
+
+Export G-code's **Files** (a file per toolpath, per tool, or one for the whole job), **Number
+files in cutting order** and **Toolpaths** work as for a flat job, in the Toolpaths list's order.
+Every file starts and ends as a single wrapped toolpath does. Within a file, toolpaths with the
+same tool run on: retract to clearance, index the axial word and A there, and carry on, with the
+spindle running and G93 still active. A change of speed alone sets the new speed at clearance. A
+new tool retracts to clearance, then writes `M05`, `G94`, an on-screen `MSG` identifying the
+tool and stock-top Z touch-off, and `M0`. It lifts immediately after that stop, before starting
+the spindle. Spindle-start Pause writes a visible `MSG` and `M0`; it then lifts again before
+the first axial or A index. A speed change with Pause also lifts after its stop. Rotary jobs
+never use M6. A file per toolpath is the same as a design holding only that toolpath, apart
+from its title line.
+
+A saved Tool Database number identifies the physical cutter across wrapped operations, even
+if its editable name changes. Without a number, the cutter's name and shape must agree to run
+on without a change. Two different cutters whose names print as the same startup load cue, or
+one T number with conflicting shapes, refuse the whole design before any file is written,
+including a filtered export. Parentheses are removed from printed comments, so `A(B)` and `AB`
+both print as `AB`; rename one cutter so its printed name differs. Give distinct cutters
+distinct Tool Database numbers and visible names. Files per tool use this same rule;
+their names still follow the toolpaths' names and gain a suffix if those file names collide.
+
+At the start of each file, the existing post lifts to clearance *before* the first spindle start.
+If **Spindle start** is **Pause**, it does not lift again after that startup pause before the first
+axial or A index. Do not jog Z during that pause. This startup sequence is part of the existing
+single-toolpath output; the fresh post-pause lift above applies to subsequent tool or speed
+changes within a file.
+
+| Cylinder axis | Axial word | Turns A | Vectric post with the same convention |
+| --- | --- | --- | --- |
+| Along X (default) | X = developed X | `-360 × Y / (π × diameter)` | Onefinity Masso WrapY2A |
+| Along Y | Y = developed Y | `-360 × X / (π × diameter)` | Onefinity Masso WrapX2A |
+
+The developed lower left sets axial zero and A0. A program uses only its axial letter, A
+and Z. The post rejects tool-center positions outside the cylinder's length, cuts reaching
+the axis and A outside −720° to 0°. This two-turn bound is a software choice. Paths may run on across the seam past one turn, within
+that bound. A closed shape may not: Export refuses a Profile whose closed path spans more
+than one turn around the cylinder, before writing any file, naming the toolpath and how far
+it would cut over itself (for example `Band: … would cut over itself by 10.407 mm (23.476°)`).
+Open paths longer than one turn are not refused. Wrapped Pockets also keep their own
+whole-cut limit (cutter width included). A design saved before the sheet followed the
+diameter opens and exports the same motion: A depends only on the diameter, and Job Setup
+shows the corrected sheet. Saving Job Setup or Machine Setup on a wrapped job stores the sheet
+with one turn around the cylinder (the typed size is kept beside it, so turning the wrap off
+or changing the cylinder axis brings it back). An exporter from before this change bounds
+paths by that stored sheet, so on a new save it either writes this build's program or refuses
+before writing; it never writes a self-overlapping shape. It does refuse seam crossings past
+one turn that this build exports. Actual sign, travel,
+alignment and clearances remain unverified. Toolpath lists are saved under `rotary_x` or
+`rotary_y`. A design set up along Y carries its tag from the Machine Setup save, before
+any toolpath exists, in the same metadata write as the setup. Planar builds and builds that
+only know cylinders along X therefore refuse to add a toolpath to it, edit its Machine
+Setup or export it. A list saved for one axis is refused under the other.
+
+An older build can still re-save the setup of a Y design: an X-only build's Job Setup drops
+the axis, a planar build's drops the axis and the diameter. The `rotary_y` tag survives, so
+every reader keeps refusing toolpaths, edits and export. To recover without redrawing,
+open **Machine Setup**: it shows **Restore the cylinder along Y**. Choose **Along Y**, check
+the diameter and the MASSO settings, and tick it. Only a complete, valid MASSO wrap along Y
+is accepted. The restore updates the setup, material sheet, cylinder and A0 seam, while keeping
+the toolpath list, its order and path drawings as saved. A changed toolpath still needs **Redraw
+changed**. An untagged legacy drawing is preserved and the restored drawing gets a distinct
+name. Any other save, an unticked or cancelled
+dialog, X, a zero diameter or another controller is refused and changes nothing. Undo of the
+older build's edit also works. The restore is offered only when the list carries the Y tag
+alone; conflicting or unknown tags stay refused.
+
+An older planar build can likewise re-save Machine Setup on an X design and drop its diameter.
+When a surviving `rotary_x` list identifies that design, Machine Setup shows **Restore the
+cylinder along X**. Keep **Along X**, enter the known diameter and tick the box. The same
+complete MASSO setup check and refusal before repair apply. The material, cylinder and seam
+redraw on restore; the toolpath list and path drawings stay as saved. An X design with no
+toolpaths has no rotary tag; after the
+older planar re-save it is an ordinary planar design, so set its diameter in Machine Setup
+before adding a wrapped path. A conflicting or unknown tag is never offered a restore. If the
+older build also discarded the size typed before wrapping, recovery keeps the size it left;
+that earlier planar size cannot be reconstructed from the saved design.
+See the [MASSO Rotary Axis Quick Start](https://docs.masso.com.au/quick-start-guides/rotary-axis).
+
+**Wrapped preview.** An eligible Profile or Pocket keeps its flat drawing ("Profile 1
+toolpath") and also gets a toolpath preview on the cylinder when the whole path fits the drawing
+limits. It shows the tool tip's path, not material removal:
+
+| Sketch | Colour | What it shows |
+| --- | --- | --- |
+| Profile 1 wrapped preview | Blue | Cutting moves (G1), with the flat drawing's direction ticks |
+| Profile 1 wrapped rapids | Orange | Rapids (G0): retract, index at the clearance, approach to the plunge gap |
+| Rotary cylinder | Grey | The cylinder's ends, the axis past both ends with an arrow at the far end, and at the zero end a quarter-turn arrow for the way the drawing wraps |
+| Rotary seam | Red | The seam: A0, where the sheet's ends meet, with a mark at the zero end |
+
+The preview is the program Export G-code writes for the toolpath, read back: the same rebuild,
+datum placement and post, then every G0 and G1 drawn, on either cylinder axis. Posted axis-zero
+Z is converted back to a radial distance from the surface before drawing. A cut at
+surface-relative depth Z is drawn at radius diameter / 2 + Z, turned −A from the top. Each move is drawn in steps
+of at most 1°. Rapids are drawn as straight lines in the axial word and A. The program's first
+index starts wherever the machine is, so the rapids start at the first pass. The cylinder lies
+along the chosen axis under the developed drawing's zero edge (Y0 along X, X0 along Y), with
+its top line on the material surface (the design's Z0). The flat drawing is the sheet rolled up
+from that edge and reads the same from outside. That is how the post's sign is drawn. The
+rotation sense on the real machine is still unverified. The preview is in the design's
+millimetres whatever the job's or the program's units.
+
+Machine Setup and Job Setup redraw the cylinder and seam. A toolpath's wrapped preview is
+redrawn with the toolpath: after changing the diameter or the axis, the Toolpaths panel shows
+**Changed: Redraw** until you redraw it. Export accepts Profiles and Pockets in order, or one
+restricted open Quick Engrave alone. A single Profile or Pocket gets a cylinder path preview.
+An open Quick
+Engrave keeps its flat drawing and full export, with a note that its cylinder path preview is
+unavailable. A mixed or unsupported job is refused by export. A Profile or Pocket path that
+exceeds the preview's point, accuracy or host-call budget gets no blue or orange wrapped sketch;
+any previous ones are removed and the reply says why. Its flat drawing, saved toolpath and full
+G-code remain available.
+Setting the wrap diameter back to zero removes Carvepath's registered cylinder, seam and wrapped
+previews. Carvepath records each generated sketch's host ID and checks it before replacing or
+deleting the sketch. If a user sketch already has a drawing name, Carvepath uses a distinct name.
+Sketches made by an older build without an ownership record are preserved; remove an obsolete one
+manually after checking that it is not your source geometry.
+Run `python3 tools/rotary_preview_smoke.py` after packaging (with `CLI=/path/to/solidcraft-cli`,
+or `solidcraft-cli` on PATH) to check the preview in the host against the exported program on
+both axes. Add `--baseline-dist DIR` with packages built from main to check that flat drawings
+and exported files stay the same.
+
+Each pass indexes at clearance. Linear segments use [G93 inverse time](https://docs.masso.com.au/supported-g-codes/g93-inverse-time-mode)
+with F equal to feed divided by developed XYZ distance, using plunge feed for radial moves.
+Only the axial word and Z change units. The program restores G94 before ending. Turns
+are timed by developed surface length, so the tool tip below the surface moves no faster
+than the programmed feed.
+
+A wrapped Pocket uses the ordinary pocket planner on the developed drawing, so its floor is the
+pocket depth below the cylinder surface (flat in developed space, a constant radius on the
+part). Holes in the picked profile stay standing as islands. Loops and raster rows at one depth
+stay down only where the link keeps the cutter inside the cleared area. Every other move between
+them retracts to clearance and indexes A there, never at cutting depth.
+A wrapped Pocket must fit in one turn, on either cylinder axis. The span of its turning
+coordinate (developed Y along X, developed X along Y), plus the cutter's width as the part sees it
+at full depth (`2 × R × asin(r / (R − depth))`), must not exceed `π × diameter`. Otherwise the
+second turn would cut the walls or islands the pocket leaves standing, and the export is refused
+before any file is written. The error names the Pocket and the cutter-sweep excess in mm and
+degrees. An open Profile may still run past one turn within A's travel bound.
+Use the rotary smoke scripts in `tools/` for offline SolidCraft checks. Optional comparisons against older plugin versions require separately built baseline packages.
 
 ## Build
 

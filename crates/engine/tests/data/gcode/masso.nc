@@ -6,6 +6,8 @@
 ( Drill 1 - 3 mm drill, deepest 4.000 mm )
 ( V-carve 1 - 60deg V-bit, deepest 1.250 mm )
 G21 G90 G17
+M05
+G94
 G0 Z5.000
 G0 X0.0000 Y0.0000
 ( ==== tool 1: 6 mm end mill ==== )

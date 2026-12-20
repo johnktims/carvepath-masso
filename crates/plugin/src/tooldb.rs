@@ -184,21 +184,26 @@ fn set_selected(id: &str) -> Result<(), PluginError> {
 
 /// The library tool a toolpath form names ("tool"), with the job's cutting data.
 pub fn lookup(p: &Value) -> Result<Option<Tool>, PluginError> {
-    let Some(key) = crate::form::text(p, "tool").filter(|k| *k != NO_TOOL) else { return Ok(None) };
+    lookup_field(p, "tool")
+}
+
+/// The library tool a toolpath form's `field` names (None: the form names none, or "none").
+pub fn lookup_field(p: &Value, field: &str) -> Result<Option<Tool>, PluginError> {
+    let Some(key) = crate::form::text(p, field).filter(|k| *k != NO_TOOL) else { return Ok(None) };
     // A dialog's live preview runs without folder grants, and a refused read ends the run: so ask
     // first, and use the per-user copy of the tools in a preview.
     if crate::in_preview() {
         let tools = remembered_tools();
         return match find_remembered(&tools, key) {
             Some((_, _, t)) => Ok(Some(t.clone())),
-            None => Err(bad("tool", format!("no tool '{key}' in the Tool Database"))),
+            None => Err(bad(field, format!("no tool '{key}' in the Tool Database"))),
         };
     }
     let lib = for_runs_named(&current(&crate::read_setup()?))?;
     let (material, machine) = context(&lib, &crate::read_setup()?);
     let t = lib.find(key, &machine).ok_or_else(|| {
         let names: Vec<&str> = lib.tools().map(|(_, t)| t.name.as_str()).collect();
-        bad("tool", format!("no tool '{key}' in the library (it has: {})", names.join(", ")))
+        bad(field, format!("no tool '{key}' in the library (it has: {})", names.join(", ")))
     })?;
     Ok(Some(t.tool_for(&material, &machine)))
 }
@@ -353,6 +358,52 @@ pub fn form_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &
         Some(n) => format!("T{n} - {tname}"),
         None => tname.clone(),
     });
+}
+
+/// Dialog defaults for an inlay's Clearing tool: a dropdown of the Tool Database's numbered end
+/// mills (the smallest first, as the default), then None; the chosen one's diameter shown in the
+/// diameter field and named in the hint.
+pub fn clear_tool_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &mut Value) {
+    let has = |f: &str| crate::units_table::PROPS.iter().any(|(e, fs)| *e == entry && fs.contains(&f));
+    if !has("clear_tool") {
+        return;
+    }
+    let none = json!({ "const": NO_TOOL, "title": "None: the clearing tool diameter below" });
+    let tools = remembered_tools();
+    let mut mills: Vec<(u32, &str, &Tool)> = tools
+        .iter()
+        .filter(|(_, _, t)| t.kind == ToolKind::EndMill && t.diameter > 0.0)
+        .filter_map(|(_, n, t)| Some((t.number?, n.as_str(), t)))
+        .collect();
+    mills.sort_by(|a, b| a.2.diameter.total_cmp(&b.2.diameter).then(a.0.cmp(&b.0)));
+    mills.dedup_by_key(|m| m.0);
+    mills.truncate(MAX_CHOICES - 1);
+    if mills.is_empty() {
+        out["clear_tool"] = json!({ "default": NO_TOOL, "choices": [none],
+            "hint": "No numbered end mill in the Tool Database: the diameter below is used, and loaded by hand at a pause" });
+        return;
+    }
+    let mut choices: Vec<Value> = mills.iter().map(|(n, name, _)| tool_choice(*n, name)).collect();
+    choices.push(none);
+    let default = format!("T{}", mills[0].0);
+    out["clear_tool"] = json!({ "default": default, "choices": choices });
+    let given = values.get("clear_tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default);
+    if given == NO_TOOL {
+        out["clear_tool"]["hint"] = json!("No Tool Database tool: the clearing tool diameter below, loaded by hand at a pause");
+        return;
+    }
+    match find_remembered(&tools, given) {
+        Some((_, name, t)) if t.kind == ToolKind::EndMill => {
+            let k = units.mm();
+            out["flat_tool_diameter"] = json!({ "default": (t.diameter / k * 10000.0).round() / 10000.0 });
+            out["clear_tool"]["hint"] = json!(match t.number {
+                Some(n) => format!("T{n} - {name}, {} mm: its number, feeds and pass depth are used", t.diameter),
+                None => name.clone(),
+            });
+        }
+        Some((_, name, _)) => out["clear_tool"]["hint"] = json!(format!("{name} isn't a flat end mill: pick an end mill")),
+        None => out["clear_tool"]["hint"] = json!(format!("No tool '{given}' in the Tool Database")),
+    }
 }
 
 // ------------------------------------------------------------------ panel ----

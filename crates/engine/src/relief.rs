@@ -1,6 +1,7 @@
 //! 3D machining of a model (a mesh or solid body): 3D roughing (Z-level
-//! clearing that leaves an allowance) and 3D finishing (raster passes that
-//! follow the surface), as common in sign and relief CAM.
+//! clearing, or layered raster lines, that leave an allowance) and 3D finishing
+//! (raster passes that follow the surface, at any angle), as common in sign and
+//! relief CAM.
 //!
 //! The model is sampled from above into a height map, so anything a 3-axis
 //! tool can't reach (undercuts) is simply bridged over. Places where the model
@@ -11,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::boundary::{Area, Boundary, BoundaryKind, Limit};
 use crate::clearing::pocket as concentric_loops;
 use crate::ops::{Move, Operation, Pass, Tool, ToolKind, pass_depths, ramp_closed};
 pub use crate::signed_area;
@@ -32,11 +34,63 @@ pub struct ReliefSource {
     /// With an automatic resolution: samples across, relative to the standard 600 (the job's
     /// modeling resolution).
     pub detail: f64,
+    /// The face of the material it cuts: side 1 (the top, the model read from above) or, on a
+    /// double-sided job, side 2 (the model read from below, cut once the material is turned
+    /// over). Kept only for side 2, so earlier toolpaths read and save as they did.
+    #[serde(skip_serializing_if = "CutSide::is_one")]
+    pub side: CutSide,
 }
 
 impl Default for ReliefSource {
     fn default() -> Self {
-        ReliefSource { scale: 1.0, z_scale: 1.0, top_offset: 0.0, resolution: 0.0, detail: 1.0 }
+        ReliefSource { scale: 1.0, z_scale: 1.0, top_offset: 0.0, resolution: 0.0, detail: 1.0, side: CutSide::One }
+    }
+}
+
+/// Which face of the material a 3D toolpath cuts, kept as the number 1 or 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CutSide {
+    #[default]
+    One,
+    Two,
+}
+
+impl CutSide {
+    pub fn is_one(&self) -> bool {
+        *self == CutSide::One
+    }
+    pub fn number(self) -> u8 {
+        match self {
+            CutSide::One => 1,
+            CutSide::Two => 2,
+        }
+    }
+    pub fn from_number(n: u64) -> Option<CutSide> {
+        match n {
+            1 => Some(CutSide::One),
+            2 => Some(CutSide::Two),
+            _ => None,
+        }
+    }
+    /// As the setup names the side (for placing and exporting).
+    pub fn setup_side(self) -> crate::setup::Side {
+        match self {
+            CutSide::One => crate::setup::Side::One,
+            CutSide::Two => crate::setup::Side::Two,
+        }
+    }
+}
+
+impl Serialize for CutSide {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(self.number())
+    }
+}
+
+impl<'de> Deserialize<'de> for CutSide {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let n = u64::deserialize(d)?;
+        CutSide::from_number(n).ok_or_else(|| serde::de::Error::custom(format!("side must be 1 or 2, not {n}")))
     }
 }
 
@@ -219,6 +273,28 @@ impl Heightmap {
         Heightmap { nx, ny, x0: self.x0 - shift, y0: self.y0 - shift, d: self.d, floor: self.floor, z }
     }
 
+    /// The map's box [x0, y0, x1, y1].
+    pub fn rect(&self) -> [f64; 4] {
+        [self.x0, self.y0, self.x_max(), self.y_max()]
+    }
+
+    /// The map grown, at the floor height, until it covers the box `b` ([x0, y0, x1, y1]).
+    pub fn covering(&self, b: [f64; 4]) -> Heightmap {
+        let cells = |gap: f64| if gap > 1e-9 { (gap / self.d - 1e-9).ceil() as usize } else { 0 };
+        let (l, bo) = (cells(self.x0 - b[0]), cells(self.y0 - b[1]));
+        let (r, t) = (cells(b[2] - self.x_max()), cells(b[3] - self.y_max()));
+        if l + bo + r + t == 0 {
+            return self.clone();
+        }
+        let (nx, ny) = (self.nx + l + r, self.ny + bo + t);
+        let mut z = vec![self.floor; nx * ny];
+        for (j, row) in self.z.chunks(self.nx).enumerate() {
+            let at = (j + bo) * nx + l;
+            z[at..at + self.nx].copy_from_slice(row);
+        }
+        Heightmap { nx, ny, x0: self.x0 - l as f64 * self.d, y0: self.y0 - bo as f64 * self.d, d: self.d, floor: self.floor, z }
+    }
+
     /// Where the tool's tip may go: at each grid point, the lowest tip height
     /// at which the tool (grown by `allowance`) doesn't cut into the surface.
     pub fn compensate(&self, tool: &Tool, allowance: f64) -> Heightmap {
@@ -386,6 +462,11 @@ pub struct FinishParams {
     /// fraction of its diameter (a tapered ball nose: of its ball tip's).
     pub tool: Tool,
     pub direction: RasterDir,
+    /// The raster turned counter-clockwise by this many degrees: lines along X
+    /// become lines at this angle from X (and Y lines at 90 degrees more). 0 keeps
+    /// the lines along the axes, as toolpaths from before the setting have them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub raster_angle_deg: f64,
     /// Material left on the surface, mm.
     pub allowance: f64,
     /// How far the path may stray from the sampled surface when points are
@@ -395,6 +476,9 @@ pub struct FinishParams {
     pub source: ReliefSource,
     /// A grayscale image as the model, instead of a body.
     pub image: Option<crate::image::ImageRelief>,
+    /// The area the tool's centre stays in.
+    #[serde(skip_serializing_if = "Boundary::is_default")]
+    pub boundary: Boundary,
 }
 
 impl Default for FinishParams {
@@ -402,10 +486,12 @@ impl Default for FinishParams {
         FinishParams {
             tool: Tool { kind: ToolKind::BallNose, diameter: 3.175, stepover: 0.1, pass_depth: 100.0, ..Tool::default() },
             direction: RasterDir::X,
+            raster_angle_deg: 0.0,
             allowance: 0.0,
             tolerance: 0.005,
             source: ReliefSource::default(),
             image: None,
+            boundary: Boundary::default(),
         }
     }
 }
@@ -447,7 +533,260 @@ fn raster(zc: &Heightmap, s: f64, along_y: bool) -> Vec<[f64; 3]> {
     out
 }
 
+/// Raster lines at spacing `s` cut to the part of them inside `limit`, joined into runs: each
+/// run zig-zags from line to line while the straight link from one line's end to the next
+/// line's start stays inside, and a new run (from clearance) starts where it can't. Every
+/// point follows the compensated surface `zc`.
+fn raster_within(zc: &Heightmap, s: f64, along_y: bool, limit: &Limit) -> Vec<Vec<[f64; 3]>> {
+    let b = limit.bbox();
+    let r = zc.rect();
+    // (u, v): u along the lines, v across them.
+    let (ui, vi) = if along_y { (1, 0) } else { (0, 1) };
+    let (u_lo, u_hi) = (r[ui], r[ui + 2]);
+    let (v_lo, v_hi) = (b[vi].max(r[vi]), b[vi + 2].min(r[vi + 2]));
+    if !(v_hi >= v_lo) {
+        return Vec::new();
+    }
+    let xy = |u: f64, v: f64| -> P2 { if along_y { [v, u] } else { [u, v] } };
+    let pt = |u: f64, v: f64| -> [f64; 3] {
+        let [x, y] = xy(u, v);
+        [x, y, zc.sample(x, y)]
+    };
+    let span = v_hi - v_lo;
+    let lines = (span / s).ceil().max(0.0) as usize + 1;
+    let step = if lines > 1 { span / (lines - 1) as f64 } else { 0.0 };
+    // Each line's spans inside the area (a line on the area's edge is read just inside it).
+    let nudge = 1e-7_f64.min(span / 4.0);
+    let rows: Vec<(f64, Vec<(f64, f64)>)> = (0..lines)
+        .map(|k| {
+            let v = (v_lo + k as f64 * step).clamp(v_lo + nudge, (v_hi - nudge).max(v_lo + nudge));
+            let spans = limit.spans(along_y, v).into_iter().map(|(a, b)| (a.max(u_lo), b.min(u_hi))).filter(|(a, b)| b - a > 1e-6).collect();
+            (v, spans)
+        })
+        .collect();
+    let du = zc.d;
+    let grid_u0 = r[ui];
+    // The points of one span, from `from` to `to` (either way): its ends and the grid's
+    // columns between.
+    let span_pts = |v: f64, from: f64, to: f64| -> Vec<[f64; 3]> {
+        let (a, b) = (from.min(to), from.max(to));
+        let mut us = vec![a];
+        let mut i = ((a - grid_u0) / du).floor() as i64 + 1;
+        loop {
+            let u = grid_u0 + i as f64 * du;
+            if u >= b - 1e-9 {
+                break;
+            }
+            if u > a + 1e-9 {
+                us.push(u);
+            }
+            i += 1;
+        }
+        us.push(b);
+        if from > to {
+            us.reverse();
+        }
+        us.into_iter().map(|u| pt(u, v)).collect()
+    };
+    let mut used: Vec<Vec<bool>> = rows.iter().map(|(_, sp)| vec![false; sp.len()]).collect();
+    let mut runs = Vec::new();
+    while let Some(k0) = (0..rows.len()).find(|&k| used[k].iter().any(|u| !u)) {
+        let Some(i0) = used[k0].iter().position(|u| !u) else { break };
+        used[k0][i0] = true;
+        let (v0, sp) = (&rows[k0].0, rows[k0].1[i0]);
+        let mut run = span_pts(*v0, sp.0, sp.1);
+        let mut end = sp.1;
+        let mut forward = true;
+        let mut k = k0;
+        while k + 1 < rows.len() {
+            let (v, v_next) = (rows[k].0, rows[k + 1].0);
+            let from = xy(end, v);
+            // The nearest span on the next line whose start (its near end, going back the
+            // other way) can be reached in a straight line inside the area.
+            let start_of = |sp: (f64, f64)| if forward { sp.1 } else { sp.0 };
+            let pick = (0..rows[k + 1].1.len())
+                .filter(|&i| !used[k + 1][i])
+                .filter(|&i| limit.holds_segment(from, xy(start_of(rows[k + 1].1[i]), v_next), du * 0.5))
+                .min_by(|&i, &j| (start_of(rows[k + 1].1[i]) - end).abs().total_cmp(&(start_of(rows[k + 1].1[j]) - end).abs()));
+            let Some(i) = pick else { break };
+            used[k + 1][i] = true;
+            let sp = rows[k + 1].1[i];
+            let (from_u, to_u) = if forward { (sp.1, sp.0) } else { (sp.0, sp.1) };
+            // The link, over the surface.
+            let to = xy(from_u, v_next);
+            let len = (to[0] - from[0]).hypot(to[1] - from[1]);
+            let n = (len / du).ceil() as usize;
+            for q in 1..n {
+                let t = q as f64 / n as f64;
+                let (x, y) = (from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t);
+                run.push([x, y, zc.sample(x, y)]);
+            }
+            run.extend(span_pts(v_next, from_u, to_u));
+            end = to_u;
+            forward = !forward;
+            k += 1;
+        }
+        runs.push(run);
+    }
+    runs
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+fn check_angle(deg: f64) -> Result<(), Error> {
+    if !deg.is_finite() || deg.abs() > 360.0 {
+        return err("raster angle must be a number of degrees from -360 to 360");
+    }
+    Ok(())
+}
+
+/// Lines at `angle_deg` from X that run along an axis: Some(false) along X,
+/// Some(true) along Y, None at any other angle.
+fn axis_of(angle_deg: f64) -> Option<bool> {
+    let a = angle_deg.rem_euclid(180.0);
+    if a < 1e-9 || 180.0 - a < 1e-9 {
+        Some(false)
+    } else if (a - 90.0).abs() < 1e-9 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Parallel lines `s` apart at `angle_deg` from X (counter-clockwise), each
+/// clipped to the map's rectangle and sampled at most a grid spacing apart.
+/// The four edges are also swept. A line tangent to a corner has zero length,
+/// and the next parallel line can meet an edge more than a cutter diameter
+/// away even when the perpendicular stepover is valid. Sweeping the edges
+/// covers those wedges without changing the requested spacing in the interior.
+pub fn raster_lines(zc: &Heightmap, s: f64, angle_deg: f64) -> Vec<Vec<P2>> {
+    let (sn, cs) = angle_deg.to_radians().sin_cos();
+    let (x1, y1) = (zc.x_max(), zc.y_max());
+    let c = [(zc.x0 + x1) / 2.0, (zc.y0 + y1) / 2.0];
+    // v: across the lines (along the normal), t: along them.
+    let v_of = |x: f64, y: f64| -(x - c[0]) * sn + (y - c[1]) * cs;
+    let corners = [v_of(zc.x0, zc.y0), v_of(x1, zc.y0), v_of(x1, y1), v_of(zc.x0, y1)];
+    let vmin = corners.iter().copied().fold(f64::MAX, f64::min);
+    let vmax = corners.iter().copied().fold(f64::MIN, f64::max);
+    let span = vmax - vmin;
+    let n = (span / s - 1e-9).ceil().max(0.0) as usize + 1;
+    let step = if n > 1 { span / (n - 1) as f64 } else { 0.0 };
+    // The t range where a slab lo..hi holds base + t * dir.
+    let slab = |base: f64, dir: f64, lo: f64, hi: f64| -> Option<(f64, f64)> {
+        if dir.abs() < 1e-12 {
+            (base >= lo - 1e-9 && base <= hi + 1e-9).then_some((f64::MIN, f64::MAX))
+        } else {
+            let (a, b) = ((lo - base) / dir, (hi - base) / dir);
+            Some((a.min(b), a.max(b)))
+        }
+    };
+    let edge = |a: P2, b: P2| {
+        let m = (((b[0] - a[0]).hypot(b[1] - a[1])) / zc.d).ceil().max(1.0) as usize;
+        (0..=m)
+            .map(|i| {
+                let t = i as f64 / m as f64;
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+            })
+            .collect::<Vec<P2>>()
+    };
+    let mut lines =
+        vec![edge([zc.x0, zc.y0], [x1, zc.y0]), edge([x1, y1], [x1, zc.y0]), edge([x1, y1], [zc.x0, y1]), edge([zc.x0, zc.y0], [zc.x0, y1])];
+    for k in 0..n {
+        let v = vmin + k as f64 * step;
+        let base = [c[0] - v * sn, c[1] + v * cs];
+        let (Some(tx), Some(ty)) = (slab(base[0], cs, zc.x0, x1), slab(base[1], sn, zc.y0, y1)) else { continue };
+        let (t0, t1) = (tx.0.max(ty.0), tx.1.min(ty.1));
+        if t1 - t0 < 1e-6 {
+            continue;
+        }
+        let m = ((t1 - t0) / zc.d).ceil().max(1.0) as usize;
+        let line: Vec<P2> = (0..=m)
+            .map(|i| {
+                let t = t0 + (t1 - t0) * i as f64 / m as f64;
+                [(base[0] + t * cs).clamp(zc.x0, x1), (base[1] + t * sn).clamp(zc.y0, y1)]
+            })
+            .collect();
+        lines.push(line);
+    }
+    lines
+}
+
+/// Points from `a` to `b` (both left out), at most a grid spacing apart.
+fn between(zc: &Heightmap, a: P2, b: P2) -> impl Iterator<Item = P2> {
+    let m = ((b[0] - a[0]).hypot(b[1] - a[1]) / zc.d).ceil().max(1.0) as usize;
+    (1..m).map(move |i| {
+        let t = i as f64 / m as f64;
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    })
+}
+
+/// The finishing raster at any angle: lines over the whole map joined end to
+/// end into one zig-zag, the links straight across between line ends (inside
+/// the map, which is convex). A diagonal can cross a steep edge between grid
+/// points: use the highest of the surrounding compensated samples at each
+/// point, including on links, so interpolation cannot undercut that edge.
+fn raster_angled(zc: &Heightmap, s: f64, angle_deg: f64) -> Vec<[f64; 3]> {
+    let on = |q: P2| [q[0], q[1], zc.sample_max(q[0], q[1])];
+    let mut out: Vec<[f64; 3]> = Vec::new();
+    for (k, mut line) in raster_lines(zc, s, angle_deg).into_iter().enumerate() {
+        if k % 2 == 1 {
+            line.reverse();
+        }
+        if let Some(last) = out.last() {
+            out.extend(between(zc, [last[0], last[1]], line[0]).map(on));
+        }
+        out.extend(line.into_iter().map(on));
+    }
+    out
+}
+
+/// Keep simplification from joining points across a hole or a concave boundary.
+fn simplify_limited(points: &[[f64; 3]], tol: f64, limit: &Limit, step: f64) -> Vec<[f64; 3]> {
+    let thin = simplify(points, tol);
+    if thin.windows(2).all(|w| limit.holds_segment([w[0][0], w[0][1]], [w[1][0], w[1][1]], step)) { thin } else { points.to_vec() }
+}
+
+/// The angled interior rows and selected-area perimeter, split at shapes, holes and material.
+fn raster_angled_within(zc: &Heightmap, s: f64, angle_deg: f64, limit: &Limit) -> Vec<Vec<[f64; 3]>> {
+    // The cut and every link can cross a sampled crest between grid nodes. Use the same
+    // conservative height as an unrestricted angled raster, including on clipped perimeters.
+    let on = |q: P2| [q[0], q[1], zc.sample_max(q[0], q[1])];
+    let mut runs = Vec::new();
+    let mut current: Vec<[f64; 3]> = Vec::new();
+    for (k, mut line) in raster_lines(zc, s, angle_deg).into_iter().enumerate() {
+        if k % 2 == 1 {
+            line.reverse();
+        }
+        for span in limit.clipped_line(&line) {
+            let first = span[0];
+            if let Some(last) = current.last() {
+                let from = [last[0], last[1]];
+                if limit.holds_segment(from, first, zc.d * 0.5) {
+                    current.extend(between(zc, from, first).map(on));
+                } else {
+                    runs.push(std::mem::take(&mut current));
+                }
+            }
+            current.extend(span.into_iter().map(on));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    // Keep clipped corner coverage separate from the raster runs so no low link leaves the area.
+    runs.extend(limit.corner_lines(s.max(zc.d)).into_iter().map(|line| line.into_iter().map(on).collect()));
+    runs.extend(limit.perimeter_lines((2.0 * s).max(zc.d)).into_iter().map(|line| line.into_iter().map(on).collect()));
+    runs
+}
+
 pub fn finishing(hm: &Heightmap, p: &FinishParams) -> Result<Operation, Error> {
+    finishing_in(hm, p, None)
+}
+
+/// Finishing with the tool's centre kept inside `limit` (None: the whole map).
+pub fn finishing_in(hm: &Heightmap, p: &FinishParams, limit: Option<&Limit>) -> Result<Operation, Error> {
     let t = &p.tool;
     if !(t.diameter > 0.0) {
         return err("tool diameter must be above 0");
@@ -458,29 +797,96 @@ pub fn finishing(hm: &Heightmap, p: &FinishParams) -> Result<Operation, Error> {
     if p.allowance < 0.0 {
         return err("allowance can't be negative");
     }
+    check_angle(p.raster_angle_deg)?;
     // Safe between samples: crests kept (crest_safe), and on slopes steeper
     // than 45 degrees, kept within one sample's height of the neighbourhood's
     // highest point (a wall's top edge can fall anywhere between samples).
-    let raw = hm.compensate(t, p.allowance);
+    // A diagonal line can put the ball's edge on a plateau boundary between source-map nodes.
+    // Repair source crests before sweeping the cutter, scaled by the sample-to-tool ratio:
+    // a whole-cell source dilation leaves a broad band of reachable stock on steep ramps.
+    let raw = if axis_of(p.raster_angle_deg).is_none() {
+        let crests = hm.crest_safe();
+        let weight = (2.0 * hm.d / t.radius()).min(1.0);
+        let source = Heightmap { z: hm.z.iter().zip(&crests.z).map(|(&h, &c)| h + (c - h) * weight).collect(), ..hm.clone() };
+        source.compensate(t, p.allowance)
+    } else {
+        hm.compensate(t, p.allowance)
+    };
     let crest = raw.crest_safe();
     let dil = raw.dilated();
-    let zc = Heightmap { z: crest.z.iter().zip(&dil.z).map(|(c, m)| c.max(m - raw.d)).collect(), ..raw };
+    // The ball's sagitta over a sub-grid step is a small clearance budget for a crest that
+    // falls between contact samples. Keep the flat floor exact and the extra height local to
+    // raised geometry; the broad ramp should stay reachable after finishing.
+    let edge_budget = if axis_of(p.raster_angle_deg).is_none() { (raw.d * raw.d / (2.0 * t.radius())).min(raw.d / 10.0) } else { 0.0 };
+    let zc = Heightmap {
+        z: crest
+            .z
+            .iter()
+            .zip(&dil.z)
+            .map(|(c, m)| {
+                let h = c.max(m - raw.d);
+                h + edge_budget * ((h - raw.floor) / raw.d).clamp(0.0, 1.0)
+            })
+            .collect(),
+        ..raw
+    };
     let s = t.stepover_width();
     let tol = p.tolerance.max(1e-4);
     let mut passes = Vec::new();
-    let dirs: &[bool] = match p.direction {
-        RasterDir::X => &[false],
-        RasterDir::Y => &[true],
-        RasterDir::Xy => &[false, true],
+    let a = p.raster_angle_deg;
+    let angles: &[f64] = match p.direction {
+        RasterDir::X => &[a],
+        RasterDir::Y => &[a + 90.0],
+        RasterDir::Xy => &[a, a + 90.0],
     };
-    for &along_y in dirs {
-        let pts = simplify(&raster(&zc, s, along_y), tol);
-        passes.push(Pass { moves: pts.into_iter().map(|to| Move { to, rapid: false }).collect() });
+    for &angle in angles {
+        match limit {
+            None => {
+                // Keep the old path byte-for-byte for default and legacy toolpaths.
+                let raw = match axis_of(angle) {
+                    Some(along_y) => raster(&zc, s, along_y),
+                    None => raster_angled(&zc, s, angle),
+                };
+                let pts = simplify(&raw, tol);
+                passes.push(Pass { moves: pts.into_iter().map(|to| Move { to, rapid: false }).collect() });
+            }
+            Some(limit) => {
+                let runs = match axis_of(angle) {
+                    Some(along_y) => raster_within(&zc, s, along_y, limit),
+                    None => raster_angled_within(&zc, s, angle, limit),
+                };
+                for run in runs {
+                    let pts = simplify_limited(&run, tol, limit, zc.d);
+                    passes.push(Pass { moves: pts.into_iter().map(|to| Move { to, rapid: false }).collect() });
+                }
+            }
+        }
+    }
+    if passes.is_empty() {
+        return err("the machining boundary leaves nothing to machine: no raster line crosses it");
     }
     Ok(Operation { name: "3D Finishing".into(), tool: t.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 })
 }
 
 // ---------------------------------------------------------------- roughing ----
+
+/// How 3D roughing takes the material down to the allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RoughStrategy {
+    /// Level by level, loops round what stands above each level (ramping in).
+    #[default]
+    ZLevel,
+    /// Level by level, back-and-forth lines that follow the model wherever it
+    /// stands above the level: suits shallow reliefs.
+    Raster,
+}
+
+impl RoughStrategy {
+    fn is_default(&self) -> bool {
+        *self == RoughStrategy::ZLevel
+    }
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -490,11 +896,20 @@ pub struct RoughParams {
     pub tool: Tool,
     /// Material left over the surface for finishing, mm.
     pub allowance: f64,
+    /// Z level only: the angle the tool ramps in at.
     pub ramp_angle_deg: f64,
+    #[serde(skip_serializing_if = "RoughStrategy::is_default")]
+    pub strategy: RoughStrategy,
+    /// Raster only: the lines' angle from X, counter-clockwise, degrees.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub raster_angle_deg: f64,
     #[serde(flatten)]
     pub source: ReliefSource,
     /// A grayscale image as the model, instead of a body.
     pub image: Option<crate::image::ImageRelief>,
+    /// The area the tool's centre stays in.
+    #[serde(skip_serializing_if = "Boundary::is_default")]
+    pub boundary: Boundary,
 }
 
 impl Default for RoughParams {
@@ -503,8 +918,11 @@ impl Default for RoughParams {
             tool: Tool { kind: ToolKind::EndMill, diameter: 3.175, stepover: 0.4, pass_depth: 1.0, ..Tool::default() },
             allowance: 0.3,
             ramp_angle_deg: 3.0,
+            strategy: RoughStrategy::ZLevel,
+            raster_angle_deg: 0.0,
             source: ReliefSource::default(),
             image: None,
+            boundary: Boundary::default(),
         }
     }
 }
@@ -614,11 +1032,22 @@ fn simplify_loop(l: &[P2], tol: f64) -> Vec<P2> {
 
 /// Regions (outer, holes) where the compensated map is at or below `level`.
 pub fn level_regions(zc: &Heightmap, level: f64, tol: f64) -> Vec<(Vec<P2>, Vec<Vec<P2>>)> {
-    let loops: Vec<Vec<P2>> = contours(zc, |i, j| zc.z[j * zc.nx + i] - level)
-        .into_iter()
-        .map(|l| simplify_loop(&l, tol))
-        .filter(|l| l.len() >= 3 && signed_area(l).abs() > 1e-9)
-        .collect();
+    level_regions_in(zc, level, tol, None)
+}
+
+/// Regions where the compensated map is at or below `level` and `keep` (one value per grid
+/// point, None: everywhere) is at or below 0.
+pub fn level_regions_in(zc: &Heightmap, level: f64, tol: f64, keep: Option<&[f64]>) -> Vec<(Vec<P2>, Vec<Vec<P2>>)> {
+    let f = |i: usize, j: usize| {
+        let k = j * zc.nx + i;
+        let v = zc.z[k] - level;
+        match keep {
+            Some(keep) => v.max(keep[k]),
+            None => v,
+        }
+    };
+    let loops: Vec<Vec<P2>> =
+        contours(zc, f).into_iter().map(|l| simplify_loop(&l, tol)).filter(|l| l.len() >= 3 && signed_area(l).abs() > 1e-9).collect();
     let (outers, holes): (Vec<Vec<P2>>, Vec<Vec<P2>>) = loops.into_iter().partition(|l| signed_area(l) > 0.0);
     let mut regions: Vec<(Vec<P2>, Vec<Vec<P2>>)> = outers.into_iter().map(|o| (o, Vec::new())).collect();
     for h in holes {
@@ -637,7 +1066,10 @@ pub fn level_regions(zc: &Heightmap, level: f64, tol: f64) -> Vec<(Vec<P2>, Vec<
 
 /// Can the tool feed straight from a to b at `level` without cutting below
 /// the compensated surface?
-fn link_clear(zc: &Heightmap, a: P2, b: P2, level: f64) -> bool {
+fn link_clear(zc: &Heightmap, a: P2, b: P2, level: f64, limit: Option<&Limit>) -> bool {
+    if limit.is_some_and(|l| !l.holds_segment(a, b, zc.d * 0.5)) {
+        return false;
+    }
     let len = (b[0] - a[0]).hypot(b[1] - a[1]);
     let n = (len / (zc.d * 0.5)).ceil().max(1.0) as usize;
     (0..=n).all(|k| {
@@ -660,6 +1092,18 @@ fn start_near(ring: &[P2], p: P2) -> Vec<P2> {
 }
 
 pub fn roughing(hm: &Heightmap, p: &RoughParams) -> Result<Operation, Error> {
+    roughing_in(hm, p, None)
+}
+
+/// How far inside a machining boundary roughing keeps its tool's centre, for a map `d` apart:
+/// the level contours are traced between grid points, so a cell and a half keeps them inside
+/// the boundary wherever it bends, and the loops' simplifying (0.005 mm) inside too.
+pub fn rough_margin(d: f64) -> f64 {
+    1.5 * d + 0.02
+}
+
+/// Roughing with the tool's centre kept inside `limit` (None: the whole map).
+pub fn roughing_in(hm: &Heightmap, p: &RoughParams, limit: Option<&Limit>) -> Result<Operation, Error> {
     let t = &p.tool;
     if !(t.diameter > 0.0) {
         return err("tool diameter must be above 0");
@@ -673,10 +1117,32 @@ pub fn roughing(hm: &Heightmap, p: &RoughParams) -> Result<Operation, Error> {
     if p.allowance < 0.0 {
         return err("allowance can't be negative");
     }
+    check_angle(p.raster_angle_deg)?;
     let zc = hm.compensate(t, p.allowance).dilated();
-    let lowest = zc.lowest();
+    // Inside the boundary by the margin: at or below 0.
+    let keep: Option<Vec<f64>> = limit.map(|l| {
+        let m = rough_margin(zc.d);
+        l.depths(zc.nx, zc.ny, zc.x0, zc.y0, zc.d, m + 3.0 * zc.d).into_iter().map(|depth| m - depth).collect()
+    });
+    let lowest = match &keep {
+        None => zc.lowest(),
+        Some(keep) => {
+            let lowest = zc.z.iter().zip(keep).filter(|(_, k)| **k <= 0.0).map(|(z, _)| *z).fold(f64::MAX, f64::min);
+            if lowest == f64::MAX {
+                return err("the machining boundary leaves nothing to machine: it is narrower than the roughing tool's path");
+            }
+            lowest
+        }
+    };
     if lowest > -1e-6 {
         return err("nothing to rough: with this allowance the model doesn't reach below the stock top");
+    }
+    if p.strategy == RoughStrategy::Raster {
+        let passes = rough_raster(&zc, t, p.raster_angle_deg, limit, lowest);
+        if passes.is_empty() {
+            return err("nothing to rough: the tool fits nowhere below the stock top");
+        }
+        return Ok(Operation { name: "3D Roughing".into(), tool: t.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 });
     }
     let r = t.radius();
     let so = t.stepover_width();
@@ -685,7 +1151,7 @@ pub fn roughing(hm: &Heightmap, p: &RoughParams) -> Result<Operation, Error> {
     let mut prev = 0.0;
     for depth in pass_depths(-lowest, t.pass_depth) {
         let level = -depth;
-        for (outer, holes) in level_regions(&zc, level, tol) {
+        for (outer, holes) in level_regions_in(&zc, level, tol, keep.as_deref()) {
             let rings = concentric_loops(&outer, &holes, -r, r, so, 0.1);
             let mut current: Option<Pass> = None;
             for ring in rings {
@@ -695,7 +1161,7 @@ pub fn roughing(hm: &Heightmap, p: &RoughParams) -> Result<Operation, Error> {
                     None => ring,
                 };
                 match (&mut current, at) {
-                    (Some(c), Some(q)) if link_clear(&zc, q, ring[0], level) => {
+                    (Some(c), Some(q)) if link_clear(&zc, q, ring[0], level, limit) => {
                         for &pt in ring.iter().chain(std::iter::once(&ring[0])) {
                             c.moves.push(Move { to: [pt[0], pt[1], level], rapid: false });
                         }
@@ -719,6 +1185,72 @@ pub fn roughing(hm: &Heightmap, p: &RoughParams) -> Result<Operation, Error> {
         return err("nothing to rough: the tool fits nowhere below the stock top");
     }
     Ok(Operation { name: "3D Roughing".into(), tool: t.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 })
+}
+
+/// Raster roughing over the compensated (and dilated) map `zc`: at each level
+/// down to its lowest point, `tool.pass_depth` apart, lines at `angle_deg` that
+/// follow the higher of the level and the surface. A line is cut only between
+/// the first and last points where the level takes material off (where the
+/// surface is below the level before), so each move cuts at most one level's
+/// depth below what the level before left. Line ends close together (at most a
+/// tool diameter apart) are joined by a straight link that also follows the
+/// surface; elsewhere a new pass starts, and the writer lifts to safe Z between.
+fn rough_raster(zc: &Heightmap, t: &Tool, angle_deg: f64, limit: Option<&Limit>, lowest: f64) -> Vec<Pass> {
+    let mut lines: Vec<(Vec<P2>, bool)> = raster_lines(zc, t.stepover_width(), angle_deg).into_iter().map(|line| (line, false)).collect();
+    if let Some(limit) = limit {
+        lines.extend(limit.corner_lines(t.stepover_width().max(zc.d)).into_iter().map(|line| (line, false)));
+        lines.extend(limit.perimeter_lines((2.0 * t.stepover_width()).max(zc.d)).into_iter().map(|line| (line, true)));
+    }
+    let tol = 0.005;
+    let mut passes: Vec<Pass> = Vec::new();
+    let mut prev = 0.0;
+    for depth in pass_depths(-lowest, t.pass_depth) {
+        let level = -depth;
+        let z_at = |q: P2| zc.sample(q[0], q[1]).max(level);
+        let mut current: Vec<[f64; 3]> = Vec::new();
+        let mut flush = |current: &mut Vec<[f64; 3]>| {
+            if !current.is_empty() {
+                let pts = match limit {
+                    Some(l) => simplify_limited(current, tol, l, zc.d * 0.5),
+                    None => simplify(current, tol),
+                };
+                passes.push(Pass { moves: pts.into_iter().map(|to| Move { to, rapid: false }).collect() });
+                current.clear();
+            }
+        };
+        for (k, (line, clipped)) in lines.iter().enumerate() {
+            let spans = match (limit, clipped) {
+                (Some(l), false) => l.clipped_line(line),
+                _ => vec![line.clone()],
+            };
+            for span in spans {
+                // Where this level takes material off: the surface below the level before.
+                let cuts = |q: &P2| zc.sample(q[0], q[1]) < prev - 1e-9;
+                let (Some(i0), Some(i1)) = (span.iter().position(cuts), span.iter().rposition(cuts)) else { continue };
+                let mut run: Vec<P2> = span[i0..=i1].to_vec();
+                match current.last() {
+                    Some(&last) => {
+                        // Start at the end nearer the tool.
+                        let d = |q: P2| (q[0] - last[0]).hypot(q[1] - last[1]);
+                        if d(run[run.len() - 1]) < d(run[0]) {
+                            run.reverse();
+                        }
+                        if d(run[0]) <= t.diameter + 1e-9 && limit.is_none_or(|l| l.holds_segment([last[0], last[1]], run[0], zc.d * 0.5)) {
+                            current.extend(between(zc, [last[0], last[1]], run[0]).map(|q| [q[0], q[1], z_at(q)]));
+                        } else {
+                            flush(&mut current);
+                        }
+                    }
+                    None if k % 2 == 1 => run.reverse(),
+                    None => {}
+                }
+                current.extend(run.into_iter().map(|q| [q[0], q[1], z_at(q)]));
+            }
+        }
+        flush(&mut current);
+        prev = level;
+    }
+    passes
 }
 
 /// A lighter copy of operations for drawing: each pass simplified until the
@@ -895,8 +1427,10 @@ pub const CACHE_ENTRIES: usize = 4;
 /// The key a height map is kept under: the body, its box and size, and the grid.
 pub fn cache_key(body: &str, min: [f64; 3], max: [f64; 3], faces: u64, src: &ReliefSource, g: &GridSpec) -> String {
     let r = |v: f64| (v * 1e4).round() / 1e4;
+    // A side 2 read (from below) is a different map of the same body.
+    let below = if src.side == CutSide::Two { "|below" } else { "" };
     format!(
-        "{body}|{:?}|{:?}|{faces}|{}x{}@{},{},{}|s{},{},{}",
+        "{body}|{:?}|{:?}|{faces}|{}x{}@{},{},{}|s{},{},{}{below}",
         min.map(r),
         max.map(r),
         g.nx,

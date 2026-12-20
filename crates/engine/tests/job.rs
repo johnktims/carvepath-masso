@@ -192,6 +192,66 @@ fn a_v_bit_toolpath_takes_its_bit_s_diameter_from_the_library() {
 }
 
 #[test]
+fn an_inlay_refuses_known_cutting_lengths_on_either_blank() {
+    let p = Params { bit_angle_deg: 90.0, flat_tool_diameter: 3.0, floor_ridge: 0.1, ..Params::default() };
+    let inlay = InlayParams::from_gaps(3.0, 0.2, 1.0, 8.0);
+    let v = Tool { kind: ToolKind::VBit, diameter: 12.7, angle_deg: 90.0, number: Some(9), ..Tool::default() };
+    let clear = Tool { diameter: 3.0, number: Some(1), ..Tool::default() };
+    assert!(inlay.check(&p, &v, Some(&clear), true, InlayPart::Pair).is_ok(), "unknown reach keeps its prior meaning");
+    for cutter in ["V-bit", "clearing end mill"] {
+        let (mut bit, mut mill) = (v.clone(), clear.clone());
+        if cutter == "V-bit" {
+            bit.flute_length = 2.0;
+        } else {
+            mill.flute_length = 2.0;
+        }
+        let e = inlay.check(&p, &bit, Some(&mill), true, InlayPart::Pair).unwrap_err().0;
+        assert!(e.contains("plug cuts 3.8 mm") && e.contains(cutter) && e.contains("2 mm of cutting length"), "{e}");
+        if cutter == "V-bit" {
+            bit.flute_length = 3.8;
+        } else {
+            mill.flute_length = 3.8;
+        }
+        assert!(inlay.check(&p, &bit, Some(&mill), true, InlayPart::Pair).is_ok(), "exact reach is safe");
+    }
+    let deeper_pocket = InlayParams::from_gaps(4.0, 0.2, 0.1, 8.0);
+    let short = Tool { flute_length: 3.9, ..v };
+    assert!(deeper_pocket.check(&p, &short, Some(&clear), true, InlayPart::Pair).unwrap_err().0.contains("pocket cuts 4 mm"));
+}
+
+#[test]
+fn inlay_reach_checks_only_the_emitted_role() {
+    let p = Params { bit_angle_deg: 90.0, flat_tool_diameter: 3.0, floor_ridge: 0.1, ..Params::default() };
+    let v = Tool { kind: ToolKind::VBit, diameter: 12.7, angle_deg: 90.0, number: Some(9), ..Tool::default() };
+    let clear = Tool { diameter: 3.0, number: Some(1), ..Tool::default() };
+    let female = InlayParams { pocket_depth: 5.0, start_depth: 2.5, male_depth: 5.0, margin: 8.0 };
+    assert!(female.check(&p, &v, Some(&clear), true, InlayPart::Female).is_ok());
+    let female_ops = compute(&inlay_def("Saved female", female.clone(), p, v.clone(), Some(clear.clone()), InlayPart::Female), &l_sketch()).unwrap();
+    assert!(female_ops.iter().all(|op| op.name.contains("pocket")), "a saved female emits no plug");
+    for part in [InlayPart::Pair, InlayPart::Both] {
+        assert!(female.check(&p, &v, Some(&clear), true, part).unwrap_err().0.contains("plug is cut 7.5 mm"));
+    }
+    let wide = Tool { diameter: 20.0, ..v.clone() };
+    let short = Tool { flute_length: 6.0, ..wide.clone() };
+    assert!(female.check(&p, &short, Some(&clear), true, InlayPart::Female).is_ok());
+    assert!(female.check(&p, &short, Some(&clear), true, InlayPart::Pair).unwrap_err().0.contains("plug cuts 7.5 mm"));
+    let mill = Tool { flute_length: 6.0, ..clear.clone() };
+    assert!(female.check(&p, &wide, Some(&mill), true, InlayPart::Female).is_ok());
+    assert!(female.check(&p, &wide, Some(&mill), true, InlayPart::Pair).unwrap_err().0.contains("plug cuts 7.5 mm"));
+
+    // The pocket is hypothetical in a male-only cut. Its bit and mill can reach the plug.
+    let male = InlayParams { pocket_depth: 8.0, start_depth: 2.0, male_depth: 3.0, margin: 8.0 };
+    assert!(male.check(&p, &v, Some(&clear), true, InlayPart::Male).is_ok());
+    let male_ops = compute(&inlay_def("Saved male", male.clone(), p, v.clone(), Some(clear.clone()), InlayPart::Male), &l_sketch()).unwrap();
+    assert!(male_ops.iter().all(|op| op.name.contains("plug")), "a saved male emits no pocket");
+    assert!(male.check(&p, &v, Some(&clear), true, InlayPart::Both).unwrap_err().0.contains("pocket is cut 8 mm"));
+    let bit6 = Tool { flute_length: 6.0, ..wide };
+    let mill6 = Tool { flute_length: 6.0, ..clear };
+    assert!(male.check(&p, &bit6, Some(&mill6), true, InlayPart::Male).is_ok());
+    assert!(male.check(&p, &bit6, Some(&mill6), true, InlayPart::Pair).is_err());
+}
+
+#[test]
 fn inlay_plug_needs_a_clearing_tool_and_then_clears_its_background() {
     let sketch = ob();
     let p = Params { bit_angle_deg: 60.0, ..Params::default() };
@@ -228,7 +288,8 @@ fn inlay_plug_needs_a_clearing_tool_and_then_clears_its_background() {
     for pass in &clearing.passes {
         for m in &pass.moves {
             let q = m.to;
-            assert!(q[2] >= -4.5 - 1e-9 && q[2] <= -1.5 + 1e-9, "clearing depth {q:?}");
+            // It ramps in from the blank's top (the stock above the start depth is still there).
+            assert!(q[2] >= -4.5 - 1e-9 && q[2] <= 1e-9, "clearing depth {q:?}");
             let d = distance_to_loops([q[0], q[1]], &letters);
             let inside_letter = letters.iter().any(|l| {
                 let mut c = false;
@@ -433,6 +494,17 @@ fn a_toolpath_is_out_of_date_when_its_sketch_body_or_setup_changes() {
     assert_eq!(job.out_of_date("Profile 1", &print(sketch(101.0, false), &st).0), Some(true));
     let thick = Setup { job: Some(JobSetup { thickness: 12.0, ..JobSetup::default() }), ..Setup::default() };
     assert_eq!(job.out_of_date("Profile 1", &print(sketch(100.0, false), &thick).0), Some(true));
+    // A new wrap diameter resizes the sheet around the cylinder: Changed, Redraw.
+    use carvepath_engine::setup::{Dialect, MachineSetup};
+    let wrap = |d: f64| Setup {
+        machine: Some(MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(d), ..MachineSetup::default() }),
+        ..thick.clone()
+    };
+    let (on_50, _) = print(sketch(100.0, false), &wrap(50.8));
+    job.sources.insert(def.name.clone(), on_50.clone());
+    assert_eq!(job.out_of_date("Profile 1", &print(sketch(100.0, false), &wrap(50.8)).0), Some(false));
+    assert_eq!(job.out_of_date("Profile 1", &print(sketch(100.0, false), &wrap(40.0)).0), Some(true));
+    job.sources.insert(def.name.clone(), made.clone());
     // A sketch that is gone is a change; a read that failed for another reason is not known.
     let gone = sources_fingerprint(&def, &st, &mut HashMap::new(), |_, _| {
         Err(carvepath_engine::Error("invalid parameters for `sketch.inspect`: no sketch `Part`".into()))
@@ -465,4 +537,517 @@ fn a_body_s_source_is_its_shape() {
     assert_eq!(body_source(&m(3000.0), "Body1"), body_source(&m(3000.0), "Body1"));
     assert_ne!(body_source(&m(3000.0), "Body1"), body_source(&m(2990.0), "Body1"));
     assert_eq!(body_source(&m(3000.0), "Body2"), "missing");
+}
+
+#[test]
+fn rotary_metadata_requires_a_rotary_reader_and_setup() {
+    use carvepath_engine::setup::{self, Dialect, MachineSetup, Setup};
+    use serde_json::json;
+    let machine = MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), ..Default::default() };
+    let setup = Setup { machine: Some(machine), ..Default::default() };
+    let mut job = Job::default();
+    assert!(job.metadata_value(&setup)["toolpaths"].is_array());
+    job.upsert(ToolpathDef {
+        name: "Ring".into(),
+        sketch: "Sketch".into(),
+        profiles: vec![3],
+        curves: vec![],
+        drawn: Some(false),
+        form: Some(json!({"entry":"profile"})),
+        kind: Kind::Profile(ProfileParams::default()),
+    });
+    job.seconds.insert("Ring".into(), 12.0);
+    let tagged = job.metadata_value(&setup);
+    assert!(serde_json::from_value::<Job>(tagged.clone()).is_err());
+    let mut meta = json!({METADATA_KEY: tagged, setup::METADATA_KEY: setup});
+    let (read, persisted) = Job::from_metadata(&meta).unwrap();
+    assert_eq!(persisted, setup);
+    assert_eq!(read.metadata_value(&setup), tagged);
+    assert_eq!(read.metadata_value(&Setup::default()), job.metadata_value(&Setup::default()));
+    for invalid in [json!(null), json!({}), json!({"machine":{"wrap_diameter":"bad"}})] {
+        meta[setup::METADATA_KEY] = invalid;
+        assert!(Job::from_metadata(&meta).is_err());
+    }
+}
+
+#[test]
+fn planar_metadata_preserves_both_job_keys_and_the_original_wire_format() {
+    use serde_json::json;
+    let raw = json!({"version":1,"toolpaths":[{"name":"Contour","sketch":"Outline","type":"profile"}]});
+    for key in [METADATA_KEY, LEGACY_METADATA_KEY] {
+        let (job, _) = Job::from_metadata(&json!({(key):raw})).unwrap();
+        let saved = job.metadata_value(&Default::default());
+        assert_eq!(saved, json!(job));
+        let legacy: Job = serde_json::from_value(saved).unwrap();
+        assert_eq!(legacy.toolpaths[0].name, "Contour");
+    }
+}
+
+#[test]
+fn a_cylinder_along_y_has_its_own_tag_that_x_only_and_planar_readers_refuse() {
+    use carvepath_engine::setup::{self, Dialect, MachineSetup, Setup, WrapAxis};
+    use serde_json::json;
+    let x = MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), ..Default::default() };
+    // X saves keep the base wire format: no axis key.
+    assert!(serde_json::to_value(x).unwrap().get("wrap_axis").is_none());
+    let y = MachineSetup { wrap_axis: WrapAxis::Y, ..x };
+    assert_eq!(serde_json::to_value(y).unwrap()["wrap_axis"], "y");
+    let mut job = Job::default();
+    job.upsert(ToolpathDef {
+        name: "Band".into(),
+        sketch: "Sketch".into(),
+        profiles: vec![0],
+        curves: vec![],
+        drawn: Some(false),
+        form: None,
+        kind: Kind::Profile(ProfileParams::default()),
+    });
+    let sy = Setup { machine: Some(y), ..Default::default() };
+    let sx = Setup { machine: Some(x), ..Default::default() };
+    let tagged = job.metadata_value(&sy);
+    assert!(tagged["toolpaths"]["rotary_y"].is_array());
+    assert!(job.metadata_value(&sx)["toolpaths"]["rotary_x"].is_array());
+
+    // Saved and reopened: the same setup and list.
+    let meta = json!({METADATA_KEY: tagged, setup::METADATA_KEY: sy});
+    let (read, persisted) = Job::from_metadata(&meta).unwrap();
+    assert_eq!(persisted.machine.unwrap().wrap_axis, WrapAxis::Y);
+    assert_eq!(read.metadata_value(&persisted), tagged);
+
+    // Pre-rotary readers need an array; the base X-only reader knew one tag.
+    assert!(serde_json::from_value::<Job>(tagged.clone()).is_err());
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    #[allow(dead_code)]
+    enum XOnly {
+        RotaryX(serde_json::Value),
+    }
+    assert!(serde_json::from_value::<XOnly>(tagged["toolpaths"].clone()).is_err());
+
+    // A list saved for one axis is never posted for the other, or as planar.
+    for (list, machine) in [(&tagged, x), (&job.metadata_value(&sx), y), (&tagged, MachineSetup { wrap_diameter: None, ..y })] {
+        let mixed = json!({METADATA_KEY: list, setup::METADATA_KEY: Setup { machine: Some(machine), ..Default::default() }});
+        assert!(Job::from_metadata(&mixed).is_err());
+        assert!(setup::stored(&mixed).is_err());
+    }
+    let mut both = tagged.clone();
+    both["toolpaths"]["rotary_x"] = json!([]);
+    assert!(Job::from_metadata(&json!({METADATA_KEY: both, setup::METADATA_KEY: sy})).is_err());
+
+    // Before any toolpath: a Y list is still tagged, so X-only and planar readers refuse it.
+    let empty = Job::default().metadata_value(&sy);
+    assert_eq!(empty["toolpaths"], json!({"rotary_y": []}));
+    assert!(serde_json::from_value::<Job>(empty.clone()).is_err());
+    assert!(serde_json::from_value::<XOnly>(empty["toolpaths"].clone()).is_err());
+    let (read, _) = Job::from_metadata(&json!({METADATA_KEY: empty, setup::METADATA_KEY: sy})).unwrap();
+    assert!(read.toolpaths.is_empty());
+    // Empty X and planar lists keep the base's plain array.
+    assert_eq!(Job::default().metadata_value(&sx)["toolpaths"], json!([]));
+
+    // Planar with a remembered axis stays planar.
+    let flat = Setup { machine: Some(MachineSetup { wrap_diameter: None, ..y }), ..Default::default() };
+    assert!(job.metadata_value(&flat)["toolpaths"].is_array());
+}
+
+#[test]
+fn a_y_list_whose_setup_an_older_build_dropped_is_recoverable_only_as_y() {
+    use carvepath_engine::setup::{self, Dialect, MachineSetup, Setup, WrapAxis};
+    use serde_json::json;
+    let x = MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), ..Default::default() };
+    let y = MachineSetup { wrap_axis: WrapAxis::Y, ..x };
+    let mut job = Job::default();
+    for name in ["Band", "Second"] {
+        job.upsert(ToolpathDef {
+            name: name.into(),
+            sketch: "Sketch".into(),
+            profiles: vec![0],
+            curves: vec![],
+            drawn: Some(false),
+            form: None,
+            kind: Kind::Profile(ProfileParams::default()),
+        });
+    }
+    let with = |m: Option<MachineSetup>| Setup { machine: m, ..Default::default() };
+    let list = job.metadata_value(&with(Some(y)));
+    let empty = Job::default().metadata_value(&with(Some(y)));
+    let meta = |list: &serde_json::Value, m: Option<MachineSetup>| json!({METADATA_KEY: list, setup::METADATA_KEY: with(m)});
+
+    // What older builds leave: X-only drops the axis (an X wrap remains), planar drops the wrap.
+    // Saving the setup without a Machine Setup at all keeps the tag too.
+    let x_only = MachineSetup { wrap_axis: WrapAxis::X, ..y };
+    let planar = MachineSetup { wrap_diameter: None, wrap_axis: WrapAxis::X, ..y };
+    for l in [&list, &empty] {
+        for (m, says) in [
+            (Some(x_only), "not saved for a cylinder along X but along Y"),
+            (Some(planar), "require a wrap diameter"),
+            (None, "require a wrap diameter"),
+        ] {
+            let stuck = meta(l, m);
+            assert_eq!(setup::dropped_wrap(&stuck), Some((WrapAxis::Y, with(m))), "{m:?}");
+            // Still refused by every reader, with the way out.
+            let e = setup::stored(&stuck).unwrap_err();
+            assert!(e.contains(says) && e.contains("Restore the cylinder along Y") && e.contains("Undo"), "{e}");
+            assert!(Job::from_metadata(&stuck).is_err());
+        }
+    }
+
+    // Healthy, conflicting, malformed or unknown lists are not offered a restore.
+    let mut both = list.clone();
+    both["toolpaths"]["rotary_x"] = json!([]);
+    let mut object = list.clone();
+    object["toolpaths"] = json!({"rotary_y": {"name": "Band"}});
+    let mut unknown = list.clone();
+    unknown["toolpaths"] = json!({"rotary_z": []});
+    let x_list = job.metadata_value(&with(Some(x)));
+    let bad = MachineSetup { wrap_diameter: Some(-1.0), ..x_only };
+    for (l, m) in [
+        (&list, Some(y)),
+        (&empty, Some(y)),
+        (&both, Some(x_only)),
+        (&object, Some(x_only)),
+        (&unknown, Some(planar)),
+        (&x_list, Some(y)),
+        (&list, Some(bad)),
+        (&json!({"version": 1, "toolpaths": []}), Some(planar)),
+    ] {
+        assert_eq!(setup::dropped_wrap(&meta(l, m)), None, "{l} {m:?}");
+    }
+    assert_eq!(setup::dropped_wrap(&json!({})), None);
+
+    // Only a complete, valid MASSO wrap along Y may replace the dropped setup.
+    assert!(y.restores_wrap(WrapAxis::Y).is_ok());
+    for m in [
+        x,
+        planar,
+        MachineSetup { dialect: Dialect::Grbl, ..y },
+        MachineSetup { return_home: true, ..y },
+        MachineSetup { wrap_diameter: Some(0.0), ..y },
+    ] {
+        assert!(m.restores_wrap(WrapAxis::Y).is_err(), "{m:?}");
+    }
+    // Restored, the same stored list reads back unchanged, in order.
+    let (read, s) = Job::from_metadata(&meta(&list, Some(y))).unwrap();
+    assert_eq!(s.machine, Some(y));
+    assert_eq!(read.toolpaths.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Band", "Second"]);
+    assert_eq!(read.metadata_value(&s), list);
+}
+
+#[test]
+fn an_x_list_whose_diameter_an_older_build_dropped_is_recoverable_only_as_x() {
+    use carvepath_engine::setup::{self, Dialect, MachineSetup, Setup, WrapAxis};
+    use serde_json::json;
+    let x = MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), ..Default::default() };
+    let mut job = Job::default();
+    for name in ["Band", "Second"] {
+        job.upsert(ToolpathDef {
+            name: name.into(),
+            sketch: "Sketch".into(),
+            profiles: vec![0],
+            curves: vec![],
+            drawn: Some(false),
+            form: None,
+            kind: Kind::Profile(ProfileParams::default()),
+        });
+    }
+    let with = |m: Option<MachineSetup>| Setup { machine: m, ..Default::default() };
+    let list = job.metadata_value(&with(Some(x)));
+    assert!(list["toolpaths"]["rotary_x"].is_array());
+    let meta = |list: &serde_json::Value, m: Option<MachineSetup>| json!({METADATA_KEY: list, setup::METADATA_KEY: with(m)});
+
+    // What a planar build's Machine Setup leaves: the X tag, no diameter. Or no Machine Setup.
+    let planar = MachineSetup { wrap_diameter: None, ..x };
+    let tagged_empty = json!({"version": 1, "toolpaths": {"rotary_x": []}});
+    for l in [&list, &tagged_empty] {
+        for m in [Some(planar), None] {
+            let stuck = meta(l, m);
+            assert_eq!(setup::dropped_wrap(&stuck), Some((WrapAxis::X, with(m))), "{m:?}");
+            let e = setup::stored(&stuck).unwrap_err();
+            assert!(
+                e.contains("require a wrap diameter") && e.contains("along X") && e.contains("Restore the cylinder along X") && e.contains("Undo"),
+                "{e}"
+            );
+            assert!(Job::from_metadata(&stuck).is_err());
+        }
+    }
+
+    // An empty X design is saved untagged, so the planar build leaves an ordinary planar design.
+    let empty = Job::default().metadata_value(&with(Some(x)));
+    assert!(empty["toolpaths"].is_array());
+    assert_eq!(setup::dropped_wrap(&meta(&empty, Some(planar))), None);
+    assert!(Job::from_metadata(&meta(&empty, Some(planar))).is_ok());
+
+    // Healthy, conflicting, malformed or unknown: no restore. A Y axis without a diameter on an X
+    // list is no older build's doing.
+    let mut both = list.clone();
+    both["toolpaths"]["rotary_y"] = json!([]);
+    let mut object = list.clone();
+    object["toolpaths"] = json!({"rotary_x": {"name": "Band"}});
+    let y_no_diameter = MachineSetup { wrap_axis: WrapAxis::Y, ..planar };
+    let y = MachineSetup { wrap_axis: WrapAxis::Y, ..x };
+    let bad = MachineSetup { safe_z: -1.0, ..planar };
+    for (l, m) in
+        [(&list, Some(x)), (&both, Some(planar)), (&object, Some(planar)), (&list, Some(y_no_diameter)), (&list, Some(y)), (&list, Some(bad))]
+    {
+        assert_eq!(setup::dropped_wrap(&meta(l, m)), None, "{l} {m:?}");
+    }
+    // Both conflicting setups stay refused.
+    assert!(setup::stored(&meta(&list, Some(y_no_diameter))).is_err());
+    assert!(setup::stored(&meta(&list, Some(y))).is_err());
+
+    // Only a complete, valid MASSO wrap along X may replace the dropped setup.
+    assert!(x.restores_wrap(WrapAxis::X).is_ok());
+    for m in [
+        y,
+        planar,
+        MachineSetup { dialect: Dialect::Grbl, ..x },
+        MachineSetup { return_home: true, ..x },
+        MachineSetup { wrap_diameter: Some(0.0), ..x },
+        MachineSetup { wrap_diameter: Some(f64::NAN), ..x },
+    ] {
+        let e = m.restores_wrap(WrapAxis::X).unwrap_err();
+        assert!(!e.contains("along Y:"), "{m:?}: {e}");
+    }
+    assert!(x.restores_wrap(WrapAxis::Y).is_err());
+    // Restored, the same stored list reads back unchanged, in order.
+    let (read, s) = Job::from_metadata(&meta(&list, Some(x))).unwrap();
+    assert_eq!(s.machine, Some(x));
+    assert_eq!(read.toolpaths.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Band", "Second"]);
+    assert_eq!(read.metadata_value(&s), list);
+}
+
+/// The fit tests' motif as a sketch: an L, 34 x 26 mm, with an off-centre 5 x 12 counter.
+fn l_sketch() -> carvepath_engine::Sketch {
+    let pts = [[0.0, 0.0], [34.0, 0.0], [34.0, 10.0], [16.0, 10.0], [16.0, 26.0], [0.0, 26.0]];
+    let hole = [[4.0, 4.0], [4.0, 16.0], [9.0, 16.0], [9.0, 4.0]];
+    let lines = |p: &[[f64; 2]], tag: &str| -> Vec<serde_json::Value> {
+        (0..p.len())
+            .map(|i| serde_json::json!({"id": format!("{tag}{i}"), "type": "line", "start_at": p[i], "end_at": p[(i + 1) % p.len()]}))
+            .collect()
+    };
+    let mut curves = lines(&pts, "o");
+    curves.extend(lines(&hole, "h"));
+    let ids = |n: usize, tag: &str| (0..n).map(|i| format!("{tag}{i}")).collect::<Vec<_>>();
+    let sketch = serde_json::json!({"name": "Lettering", "curves": curves,
+        "profiles": [{"index": 0, "curves": ids(6, "o"), "holes": [ids(4, "h")]}]});
+    parse_sketch(&sketch.to_string()).unwrap()
+}
+
+fn inlay_def(name: &str, inlay: InlayParams, params: Params, v_tool: Tool, clear: Option<Tool>, part: InlayPart) -> ToolpathDef {
+    ToolpathDef {
+        name: name.into(),
+        sketch: "Lettering".into(),
+        profiles: Vec::new(),
+        curves: Vec::new(),
+        drawn: None,
+        form: None,
+        kind: Kind::Inlay { inlay, params, v_tool, clear_tool: clear, part },
+    }
+}
+
+/// A 60 degree, 12.7 mm V-bit (T8) and a 3 mm end mill (T3), as from the Tool Database.
+fn shop_tools() -> (Params, Tool, Tool) {
+    let p = Params { bit_angle_deg: 60.0, flat_tool_diameter: 3.0, stepdown: 0.75, ..Params::default() };
+    let v = Tool { kind: ToolKind::VBit, angle_deg: 60.0, diameter: 12.7, number: Some(8), library_name: Some("60 V".into()), ..Tool::default() };
+    let c = Tool { kind: ToolKind::EndMill, diameter: 3.0, number: Some(3), library_name: Some("3 mm end mill".into()), ..Tool::default() };
+    (p, v, c)
+}
+
+/// The constant depths the clearing laps run at, in cutting order, and where each pass starts.
+fn clearing_levels(ops: &[Operation], role: &str) -> (Vec<f64>, Vec<f64>) {
+    let mut levels: Vec<f64> = Vec::new();
+    let mut starts = Vec::new();
+    for o in ops.iter().filter(|o| o.name.contains(role) && o.name.contains("clearing")) {
+        for p in &o.passes {
+            starts.push(p.moves[0].to[2]);
+            let z = p.moves.iter().map(|m| m.to[2]).fold(f64::MAX, f64::min);
+            if !levels.iter().any(|l| (l - z).abs() < 1e-9) {
+                levels.push(z);
+            }
+        }
+    }
+    (levels, starts)
+}
+
+#[test]
+fn plug_clearing_starts_at_the_blank_s_top_in_stepdown_layers() {
+    // start 2.8 and plug depth 1 with a 0.75 stepdown used to plunge the end mill 2.8 mm
+    // into solid wood, then slot 3.3 mm deep in one layer.
+    let sketch = l_sketch();
+    let (p, v, c) = shop_tools();
+    let inlay = InlayParams { pocket_depth: 3.0, start_depth: 2.8, male_depth: 1.0, margin: 3.0 };
+    let ops = compute(&inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Male), &sketch).unwrap();
+    let (mut levels, starts) = clearing_levels(&ops, "plug");
+    levels.sort_by(|a, b| b.total_cmp(a));
+    assert!((levels.last().unwrap() + 3.8).abs() < 1e-9, "down to start + plug depth: {levels:?}");
+    let mut above = 0.0;
+    for l in &levels {
+        assert!(above - l <= 0.75 + 1e-9, "a layer more than the stepdown below the last: {levels:?}");
+        above = *l;
+    }
+    assert_eq!(levels.len(), 6, "{levels:?}");
+    // Every pass enters at the top or on a layer already cut, then ramps down.
+    assert!(starts.iter().any(|z| z.abs() < 1e-9), "the first layer ramps in from Z0: {starts:?}");
+    for z in starts.iter().filter(|z| **z < -1e-9) {
+        assert!(levels.iter().any(|l| (l - z).abs() < 1e-9), "a pass starts at {z}, not on a layer already cut");
+    }
+
+    // Stepdown 0: one layer at full depth, still entered from the top.
+    let flat = Params { stepdown: 0.0, ..p };
+    let ops = compute(&inlay_def("Fit", inlay.clone(), flat, v.clone(), Some(c.clone()), InlayPart::Male), &sketch).unwrap();
+    let (levels, starts) = clearing_levels(&ops, "plug");
+    assert_eq!(levels.len(), 1);
+    assert!((levels[0] + 3.8).abs() < 1e-9);
+    assert!(starts.iter().all(|z| z.abs() < 1e-9), "{starts:?}");
+
+    // The pocket's clearing is as it was: layers of the stepdown from the top.
+    let ops = compute(&inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Female), &sketch).unwrap();
+    let (levels, _) = clearing_levels(&ops, "pocket");
+    assert_eq!(levels.len(), 4, "{levels:?}");
+
+    // Part both cuts the same plug, moved along X.
+    let both = compute(&inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Both), &sketch).unwrap();
+    let male = compute(&inlay_def("Fit", inlay, p, v, Some(c), InlayPart::Male), &sketch).unwrap();
+    let plug = |ops: &[Operation]| -> Vec<[f64; 3]> {
+        ops.iter().filter(|o| o.name.contains("plug")).flat_map(|o| o.passes.iter()).flat_map(|p| p.moves.iter()).map(|m| m.to).collect()
+    };
+    let (b, m) = (plug(&both), plug(&male));
+    assert_eq!(b.len(), m.len());
+    let dx = b[0][0] - m[0][0];
+    assert!(dx > 0.0);
+    assert!(b.iter().zip(&m).all(|(q, r)| (q[0] - r[0] - dx).abs() < 1e-9 && q[1] == r[1] && q[2] == r[2]));
+}
+
+#[test]
+fn a_two_blank_pair_keeps_its_parts_apart_and_names_them() {
+    let sketch = l_sketch();
+    let (p, v, c) = shop_tools();
+    let inlay = InlayParams::from_gaps(4.0, 0.3, 1.5, 4.0);
+    let def = inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Pair);
+    let ops = compute(&def, &sketch).unwrap();
+    let names: Vec<&str> = ops.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["Fit - pocket (clearing)", "Fit - pocket", "Fit - plug (clearing)", "Fit - plug"]);
+    let blanks: Vec<Option<Blank>> = ops.iter().map(|o| inlay_blank(&def, o)).collect();
+    assert_eq!(blanks, [Some(Blank::Pocket), Some(Blank::Pocket), Some(Blank::Plug), Some(Blank::Plug)]);
+    // Clearing first, then the V-bit, on each blank; the plug where the pocket is (not beside it).
+    assert_eq!(job_tools(&ops), ["3 mm end mill", "60 V", "3 mm end mill", "60 V"]);
+    let male = compute(&inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Male), &sketch).unwrap();
+    assert_eq!(ops[2].passes[0].moves[0].to, male[0].passes[0].moves[0].to);
+    // Depths: the pocket D deep, the plug D - G + S below its blank's top.
+    let deepest = |role: &str| ops.iter().filter(|o| o.name.contains(role)).map(|o| o.deepest()).fold(0.0, f64::max);
+    assert!((deepest("pocket") - 4.0).abs() < 1e-9);
+    assert!((deepest("plug") - (4.0 - 0.3 + 1.5)).abs() < 1e-9);
+    // Other toolpaths and other inlay parts belong to no second blank.
+    let both = inlay_def("Fit", inlay.clone(), p, v.clone(), Some(c.clone()), InlayPart::Both);
+    assert_eq!(inlay_blank(&both, &ops[3]), None);
+
+    // The notes name each blank and carry one pair ID; a change to the fit changes it.
+    let notes = inlay_notes(&def, &ops).unwrap();
+    assert!(notes.pocket[0].starts_with("POCKET BLANK - Fit"), "{:?}", notes.pocket);
+    assert!(notes.plug[0].starts_with("PLUG BLANK - Fit") && notes.plug[0].contains("5.2 mm"), "{:?}", notes.plug);
+    assert!(notes.pocket[1].contains(&notes.pair_id) && notes.plug[1].contains(&notes.pair_id));
+    assert!(notes.pocket.iter().chain(&notes.plug).all(|n| !n.contains('(') && !n.contains(')')), "no brackets in G-code comments");
+    let again = inlay_notes(&def, &compute(&def, &sketch).unwrap()).unwrap();
+    assert_eq!(again.pair_id, notes.pair_id, "the same design and settings give the same pair ID");
+    let looser = inlay_def("Fit", InlayParams::from_gaps(4.0, 0.4, 1.5, 4.0), p, v.clone(), Some(c.clone()), InlayPart::Pair);
+    assert_ne!(inlay_notes(&looser, &compute(&looser, &sketch).unwrap()).unwrap().pair_id, notes.pair_id);
+    assert!(inlay_notes(&both, &ops).is_none());
+}
+
+#[test]
+fn inlay_settings_that_cannot_fit_are_refused_before_any_output() {
+    let sketch = l_sketch();
+    let (p, v, c) = shop_tools();
+    let refused = |inlay: InlayParams, params: Params, v: Tool, c: Option<Tool>| -> String {
+        compute(&inlay_def("Fit", inlay, params, v, c, InlayPart::Pair), &sketch).unwrap_err().0
+    };
+    let ok = InlayParams::from_gaps(4.0, 0.3, 1.5, 4.0);
+    // No glue gap, or one as deep as the pocket.
+    assert!(refused(InlayParams::from_gaps(4.0, 0.0, 1.5, 4.0), p, v.clone(), Some(c.clone())).contains("glue gap"));
+    assert!(refused(InlayParams::from_gaps(4.0, 4.0, 1.5, 4.0), p, v.clone(), Some(c.clone())).contains("glue gap"));
+    assert!(refused(InlayParams::from_gaps(4.0, 0.3, 0.0, 4.0), p, v.clone(), Some(c.clone())).contains("surface clearance"));
+    // A plug deeper than the V-bit reaches (a 6.35 mm 60 degree bit reaches 5.5 mm).
+    let small = Tool { diameter: 6.35, ..v.clone() };
+    let e = refused(InlayParams::from_gaps(5.0, 0.3, 1.5, 4.0), p, small.clone(), Some(c.clone()));
+    assert!(e.contains("plug is cut 6.2 mm deep") && e.contains("only cuts 5.499 mm"), "{e}");
+    // ... unless the bit isn't from the Tool Database (its diameter isn't known).
+    let hand = Tool { number: None, library_name: None, ..small };
+    assert!(compute(&inlay_def("Fit", InlayParams::from_gaps(5.0, 0.3, 1.5, 4.0), p, hand, Some(c.clone()), InlayPart::Pair), &sketch).is_ok());
+    // A flat-tipped V-bit, or floor ridges as high as the glue gap.
+    assert!(refused(ok.clone(), p, Tool { tip_diameter: 0.5, ..v.clone() }, Some(c.clone())).contains("pointed V-bit"));
+    assert!(refused(ok.clone(), Params { floor_ridge: 0.3, ..p }, v.clone(), Some(c.clone())).contains("floor ridge"));
+    // Equal in shop terms even when the stored start depth makes the gap 0.20000000000000018.
+    let stored = InlayParams { start_depth: 2.8, ..InlayParams::from_gaps(3.0, 0.2, 1.0, 4.0) };
+    assert!(refused(stored, Params { floor_ridge: 0.2, ..p }, v.clone(), Some(c.clone())).contains("floor ridge"));
+    // A clearing tool that isn't a flat end mill.
+    let ball = Tool { kind: ToolKind::BallNose, ..c.clone() };
+    assert!(refused(ok.clone(), p, v.clone(), Some(ball.clone())).contains("flat end mill"));
+    let mut kind = Kind::Inlay { inlay: ok.clone(), params: p, v_tool: v.clone(), clear_tool: None, part: InlayPart::Pair };
+    assert!(kind.use_library_clear_tool(&ball).is_err());
+    // A narrow margin is allowed, with a warning in the plug's files.
+    let narrow = InlayParams::from_gaps(4.0, 0.3, 1.5, 1.0);
+    let ops = compute(&inlay_def("Fit", narrow, p, v, Some(c), InlayPart::Pair), &sketch).unwrap();
+    assert!(ops.iter().filter(|o| o.name.contains("plug")).all(|o| o.warnings.iter().any(|w| w.contains("margin"))));
+    assert!(ops.iter().filter(|o| o.name.contains("pocket")).all(|o| o.warnings.is_empty()));
+}
+
+#[test]
+fn a_library_clearing_tool_keeps_its_number_name_and_feeds() {
+    let (p, v, c) = shop_tools();
+    let lib = Tool { diameter: 3.175, feed: 1500.0, plunge_feed: 400.0, rpm: 16000.0, pass_depth: 1.2, ..c };
+    let unlayered = Params { stepdown: 0.0, ..p };
+    let mut kind =
+        Kind::Inlay { inlay: InlayParams::from_gaps(4.0, 0.3, 1.5, 4.0), params: unlayered, v_tool: v, clear_tool: None, part: InlayPart::Pair };
+    kind.use_library_clear_tool(&lib).unwrap();
+    let Kind::Inlay { params, clear_tool: Some(t), .. } = &kind else { panic!() };
+    assert_eq!((t.number, t.name().as_str(), t.feed, t.rpm), (Some(3), "3 mm end mill", 1500.0, 16000.0));
+    assert_eq!(params.flat_tool_diameter, 3.175, "the clearing is planned for the library tool's diameter");
+    assert_eq!(params.stepdown, 1.2, "stepdown 0 takes the tool's pass depth");
+    // A saved pair reads back as a pair, and a one-blank inlay as before.
+    let json = serde_json::to_value(&kind).unwrap();
+    assert_eq!(json["part"], "pair");
+    let mut both = json;
+    both["part"] = serde_json::json!("both");
+    assert!(matches!(serde_json::from_value::<Kind>(both).unwrap(), Kind::Inlay { part: InlayPart::Both, .. }));
+}
+
+#[test]
+fn gap_settings_convert_to_and_from_the_start_and_plug_depths() {
+    let ip = InlayParams::from_gaps(5.0, 0.4, 1.2, 6.0);
+    assert!((ip.start_depth - 4.6).abs() < 1e-12 && ip.male_depth == 1.2);
+    assert!((ip.glue_gap() - 0.4).abs() < 1e-12 && ip.surface_clearance() == 1.2);
+    assert!((ip.plug_cut_depth() - 5.8).abs() < 1e-12);
+    // The old defaults: start 2.5 in a 5 mm pocket is a 2.5 mm glue gap, plug depth 5 the clearance.
+    let old = InlayParams::default();
+    assert_eq!((old.glue_gap(), old.surface_clearance()), (2.5, 5.0));
+}
+
+#[test]
+fn a_separate_pocket_and_plug_must_still_fit_each_other() {
+    let (p, v, c) = shop_tools();
+    let pocket = |depth: f64, start: f64| {
+        inlay_def("Pocket", InlayParams { pocket_depth: depth, start_depth: start, ..InlayParams::default() }, p, v.clone(), None, InlayPart::Female)
+    };
+    let plug = inlay_def(
+        "Plug",
+        InlayParams { pocket_depth: 3.0, start_depth: 2.8, ..InlayParams::default() },
+        p,
+        v.clone(),
+        Some(c.clone()),
+        InlayPart::Male,
+    );
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), plug.clone()]).is_ok());
+    let e = inlay_pairs_match(&[pocket(4.0, 3.8), plug.clone()]).unwrap_err().0;
+    assert!(e.starts_with("Pocket (pocket) and Plug (plug)") && e.contains("4 mm") && e.contains("3 mm"), "{e}");
+    let other_bit = inlay_def(
+        "Plug",
+        InlayParams { pocket_depth: 3.0, start_depth: 2.8, ..InlayParams::default() },
+        Params { bit_angle_deg: 90.0, ..p },
+        v.clone(),
+        Some(c),
+        InlayPart::Male,
+    );
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), other_bit]).unwrap_err().0.contains("90 deg"));
+    // Other shapes of the same sketch are another inlay.
+    let elsewhere = ToolpathDef { profiles: vec![1], ..plug };
+    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere]).is_ok());
 }

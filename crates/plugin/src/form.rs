@@ -9,7 +9,7 @@ use carvepath_engine::image::{self as img, ImagePlace, ImageRelief, PhotoParams}
 use carvepath_engine::job::{self, InlayPart, Kind};
 use carvepath_engine::laser::{LaserParams, LaserSetup, PassOrder};
 use carvepath_engine::ops::{self, Direction, PocketStyle, Side, TabShape, Tool, ToolKind};
-use carvepath_engine::relief::{FinishParams, RasterDir, ReliefSource, RoughParams};
+use carvepath_engine::relief::{Boundary, BoundaryKind, CutSide, FinishParams, RasterDir, ReliefSource, RoughParams, RoughStrategy};
 use carvepath_engine::setup::{self, JobUnits};
 use serde_json::{Value, json};
 
@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 /// What a toolpath is made from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    /// The measured stock and Job/Machine Setup, without a selected sketch.
+    Stock,
     /// A sketch's closed profiles.
     Profiles,
     /// A sketch's curves, open ones and circles too.
@@ -45,6 +47,7 @@ pub const TOOLPATHS: &[Toolpath] = &[
     Toolpath { entry: "drilling", kind: "drill", source: Source::Curves },
     Toolpath { entry: "chamfer", kind: "chamfer", source: Source::Profiles },
     Toolpath { entry: "v-carve-inlay", kind: "inlay", source: Source::Profiles },
+    Toolpath { entry: "round-square-stock", kind: "round-square-stock", source: Source::Stock },
     Toolpath { entry: "quick-engrave", kind: "quick-engrave", source: Source::Curves },
     Toolpath { entry: "fluting", kind: "fluting", source: Source::Curves },
     Toolpath { entry: "prism", kind: "prism", source: Source::Profiles },
@@ -158,6 +161,77 @@ fn one_of(p: &Value, key: &str, default: &str, allowed: &[&str]) -> Result<Strin
     if allowed.contains(&v.as_str()) { Ok(v) } else { Err(bad(key, format!("must be one of {}", allowed.join(", ")))) }
 }
 
+/// The inlay form's glue gap and surface clearance when not given, mm (the manifest's defaults).
+pub const INLAY_GLUE_GAP: f64 = 0.3;
+pub const INLAY_SURFACE_CLEARANCE: f64 = 1.5;
+
+/// Whether an inlay form is from before the glue gap and surface clearance: it gives the plug's
+/// start depth or depth (`start_depth`, `male_depth`), which then win over a glue gap and
+/// surface clearance filled in with their defaults; or nothing of either and a part other than a
+/// pair (a script's older call).
+fn legacy_inlay(p: &Value, part: InlayPart) -> bool {
+    let has = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if has("start_depth") || has("male_depth") {
+        return true;
+    }
+    !(has("glue_gap") || has("surface_clearance")) && part != InlayPart::Pair
+}
+
+/// A glue gap or surface clearance given with the older fields must say the same as them (or be
+/// the default, as filled in): else which was meant is unclear.
+fn legacy_inlay_agrees(p: &Value, inlay: &ops::InlayParams) -> Result<(), PluginError> {
+    let k = if text(p, "units") == Some("in") { JobUnits::In.mm() } else { 1.0 };
+    for (key, default, old) in
+        [("glue_gap", INLAY_GLUE_GAP, inlay.glue_gap()), ("surface_clearance", INLAY_SURFACE_CLEARANCE, inlay.surface_clearance())]
+    {
+        let Some(v) = p.get(key).and_then(Value::as_f64) else { continue };
+        let same = |a: f64, b: f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0);
+        // The default as the dialog fills it in: in inches, to 4 places.
+        let shown = (default / k * 10_000.0).round() / 10_000.0;
+        if !(same(v, old) || same(v, default) || same(v, default / k) || same(v, shown)) {
+            return Err(bad(key, "give the glue gap and surface clearance, or the older start_depth and male_depth, not both"));
+        }
+    }
+    Ok(())
+}
+
+/// An inlay form from before the glue gap and surface clearance, rewritten with them: glue gap =
+/// pocket depth - start depth, surface clearance = the plug's depth (the same cut, see
+/// `ops::InlayParams`). Its values stay in the form's units. Done before a form's lengths are
+/// converted or it is reopened, so only the gaps are ever shown or kept. Other forms are left.
+pub fn upgrade_inlay(entry: &str, p: &mut Value) {
+    if toolpath(entry).is_none_or(|t| t.kind != "inlay") {
+        return;
+    }
+    let Ok(part) = choice::<InlayPart>(p, "part", "both", "") else { return };
+    if !legacy_inlay(p, part) {
+        return;
+    }
+    // The old defaults, in the form's units.
+    let k = if text(p, "units") == Some("in") { JobUnits::In.mm() } else { 1.0 };
+    let d = ops::InlayParams::default();
+    let get = |key: &str, mm: f64| match p.get(key) {
+        None | Some(Value::Null) => Some(mm / k),
+        Some(v) => v.as_f64().filter(|x| x.is_finite()),
+    };
+    let (Some(depth), Some(start), Some(male)) =
+        (get("pocket_depth", d.pocket_depth), get("start_depth", d.start_depth), get("male_depth", d.male_depth))
+    else {
+        return; // not numbers: the form's reading says so
+    };
+    let old = ops::InlayParams { pocket_depth: depth, start_depth: start, male_depth: male, margin: 0.0 };
+    if legacy_inlay_agrees(p, &old).is_err() {
+        return; // both kinds, disagreeing: the form's reading refuses it
+    }
+    let Some(o) = p.as_object_mut() else { return };
+    o.remove("start_depth");
+    o.remove("male_depth");
+    o.insert("pocket_depth".into(), json!(depth));
+    o.insert("glue_gap".into(), json!(depth - start));
+    o.insert("surface_clearance".into(), json!(male));
+    o.insert("part".into(), json!(word(part)));
+}
+
 /// An enum's name as the forms spell it.
 pub fn word<T: serde::Serialize>(v: T) -> String {
     serde_json::to_value(v).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
@@ -203,6 +277,7 @@ pub fn to_mm(entry: &str, p: &mut Value) {
 /// A kept toolpath form's lengths and feeds in `to` units, for reopening it in a job now in those
 /// units. The form says which units it was filled in (`units`; without it, already `to`).
 pub fn in_units(entry: &str, p: &mut Value, to: JobUnits) {
+    upgrade_inlay(entry, p);
     let from: JobUnits = choice(p, "units", &word(to), "mm, in").unwrap_or(to);
     if from != to {
         // Shown to 4 decimals of an inch, or 3 of a mm, as the forms show them.
@@ -324,17 +399,34 @@ pub fn toolpath_kind_from_form(t: &Toolpath, p: &Value, detail: f64) -> Result<K
         "inlay" => {
             let d = ops::InlayParams::default();
             let params = vcarve_params(p)?;
+            let pocket_depth = num(p, "pocket_depth", d.pocket_depth)?;
+            let margin = num(p, "margin", d.margin)?;
+            // Without a part, a script's inlay is cut as it always was (both, in one blank).
+            let part = choice::<InlayPart>(p, "part", "both", "pair, both, female, male")?;
+            let inlay = match legacy_inlay(p, part) {
+                // A form from before the gaps (see `upgrade_inlay`), as it was read then.
+                true => {
+                    let old = ops::InlayParams {
+                        pocket_depth,
+                        start_depth: num(p, "start_depth", d.start_depth)?,
+                        male_depth: num(p, "male_depth", d.male_depth)?,
+                        margin,
+                    };
+                    legacy_inlay_agrees(p, &old)?;
+                    old
+                }
+                false => {
+                    let glue = num(p, "glue_gap", INLAY_GLUE_GAP)?;
+                    let surface = num(p, "surface_clearance", INLAY_SURFACE_CLEARANCE)?;
+                    ops::InlayParams::from_gaps(pocket_depth, glue, surface, margin)
+                }
+            };
             Kind::Inlay {
-                inlay: ops::InlayParams {
-                    pocket_depth: num(p, "pocket_depth", d.pocket_depth)?,
-                    start_depth: num(p, "start_depth", d.start_depth)?,
-                    male_depth: num(p, "male_depth", d.male_depth)?,
-                    margin: num(p, "margin", d.margin)?,
-                },
+                inlay,
                 params,
                 v_tool: job::v_tool_for(&params, params.feed, params.plunge_feed, params.rpm),
                 clear_tool: job::clear_tool_for(&params, params.feed, params.plunge_feed, params.rpm),
-                part: choice::<InlayPart>(p, "part", "both", "both, female, male")?,
+                part,
             }
         }
         "quick-engrave" => {
@@ -347,6 +439,10 @@ pub fn toolpath_kind_from_form(t: &Toolpath, p: &Value, detail: f64) -> Result<K
                 raster_angle_deg: num(p, "raster_angle_deg", d.raster_angle_deg)?,
                 step: d.step,
             })
+        }
+        "round-square-stock" => {
+            let d = ops::RoundingParams::default();
+            Kind::Rounding(ops::RoundingParams { blank_side: num(p, "blank_side", d.blank_side)?, tool: tool_from(p, ToolKind::EndMill, &d.tool)? })
         }
         "fluting" => {
             let d = ops::FluteParams::default();
@@ -389,19 +485,43 @@ pub fn toolpath_kind_from_form(t: &Toolpath, p: &Value, detail: f64) -> Result<K
                 tool: tool_from(p, tool_type(p, t.entry)?, &d.tool)?,
                 allowance: num(p, "allowance", d.allowance)?,
                 ramp_angle_deg: num(p, "ramp_angle_deg", d.ramp_angle_deg)?,
+                strategy: choice::<RoughStrategy>(p, "strategy", "z_level", "z_level, raster")?,
+                raster_angle_deg: num(p, "raster_angle_deg", d.raster_angle_deg)?,
                 source: relief_source(p, detail)?,
                 image: image_relief(p)?,
+                boundary: boundary_from(p)?,
             })
         }
         "3d-finishing" => {
+            if text(p, "grid_file").is_some() {
+                if text(p, "tool_type").is_some_and(|kind| kind != "ball_nose") {
+                    return Err(bad("tool_type", "a rotary radius grid requires a ball nose"));
+                }
+                let tool = Tool { kind: ToolKind::BallNose, diameter: 3.0, feed: 600.0, plunge_feed: 200.0, ..Tool::default() };
+                return Ok(Kind::RotaryRelief(ops::RotaryReliefParams {
+                    tool: tool_from(p, ToolKind::BallNose, &tool)?,
+                    grid_file: text(p, "grid_file").unwrap_or_default().to_string(),
+                    stock_allowance_mm: num(p, "stock_allowance", 0.2)?,
+                    grid: ops::RadiusGrid {
+                        schema: String::new(),
+                        units: String::new(),
+                        axis_z_zero: String::new(),
+                        axial_mm: vec![],
+                        angle_deg: vec![],
+                        radius_mm: vec![],
+                    },
+                }));
+            }
             let d = FinishParams::default();
             Kind::Finishing3d(FinishParams {
                 tool: tool_from(p, tool_type(p, t.entry)?, &d.tool)?,
                 direction: choice::<RasterDir>(p, "direction", "x", "x, y, xy")?,
+                raster_angle_deg: num(p, "raster_angle_deg", d.raster_angle_deg)?,
                 allowance: num(p, "allowance", d.allowance)?,
                 tolerance: num(p, "tolerance", d.tolerance)?,
                 source: relief_source(p, detail)?,
                 image: image_relief(p)?,
+                boundary: boundary_from(p)?,
             })
         }
         "photo-v-carve" => {
@@ -455,6 +575,16 @@ pub fn toolpath_kind_from_form(t: &Toolpath, p: &Value, detail: f64) -> Result<K
     })
 }
 
+/// A 3D toolpath's machining boundary from the form (`boundary`, `boundary_offset`). A Sketch
+/// boundary's shapes are picked in the view; the plugin reads them in (see `boundary_profiles`).
+fn boundary_from(p: &Value) -> Result<Boundary, PluginError> {
+    Ok(Boundary {
+        kind: choice::<BoundaryKind>(p, "boundary", "model", "model, material, sketch")?,
+        offset: num(p, "boundary_offset", 0.0)?,
+        ..Boundary::default()
+    })
+}
+
 /// An image's placement from the form (`image`, its width under `width_key`,
 /// `image_x`, `image_y`, `image_invert`); None without an image.
 fn image_place(p: &Value, width_key: &str) -> Result<Option<ImagePlace>, PluginError> {
@@ -487,9 +617,24 @@ fn relief_source(p: &Value, detail: f64) -> Result<ReliefSource, PluginError> {
         resolution: num(p, "resolution", d.resolution)?,
         // The Job Setup's modeling resolution (export applies the current one again).
         detail,
+        side: cut_side(p)?,
     };
     s.check().map_err(|e| bad("scale", e.0))?;
     Ok(s)
+}
+
+/// The face a 3D toolpath cuts (`side`): 1 or 2, as a number or text; side 1 when unset. Anything
+/// else is refused rather than read as side 1, which would cut the wrong face.
+fn cut_side(p: &Value) -> Result<CutSide, PluginError> {
+    let wrong = || bad("side", "must be 1 (the top) or 2 (the underside, cut once the material is turned over)");
+    let n = match p.get("side") {
+        None | Some(Value::Null) => return Ok(CutSide::One),
+        Some(Value::String(t)) if t.trim().is_empty() => return Ok(CutSide::One),
+        Some(Value::String(t)) => t.trim().parse::<u64>().map_err(|_| wrong())?,
+        Some(Value::Number(n)) => n.as_u64().ok_or_else(wrong)?,
+        Some(_) => return Err(wrong()),
+    };
+    CutSide::from_number(n).ok_or_else(wrong)
 }
 
 // ------------------------------------------------------------------- setup ----
@@ -511,12 +656,14 @@ pub fn job_setup_from_form(p: &Value, base: &setup::JobSetup) -> Result<setup::J
         use_offset: flag(p, "use_offset", base.use_offset),
         offset_x: len("datum_offset_x", base.offset_x)?,
         offset_y: len("datum_offset_y", base.offset_y)?,
-        z_zero: choice(p, "z_zero", &word(base.z_zero), "surface, bed")?,
+        z_zero: choice(p, "z_zero", &word(base.z_zero), "surface, bed, axis")?,
         zero_same_side: flag(p, "zero_same_side", base.zero_same_side),
         flip: choice(p, "flip", &word(base.flip), "end_over_end, side_over_side")?,
         resolution: choice(p, "resolution", &word(base.resolution), "standard, high, very_high")?,
         model_position: Some(choice(p, "model_position", &word(base.model_position.unwrap_or_default()), "gap_above, gap_below")?),
         model_gap: Some(len("model_gap", base.model_gap.unwrap_or(0.0))?),
+        // As typed: the caller saves it for the Machine Setup (`JobSetup::saved_for`).
+        typed_size: None,
     };
     j.check().map_err(|e| bad("material", e))?;
     Ok(j)
@@ -542,6 +689,8 @@ pub fn machine_setup_from_form(p: &Value, job: &setup::JobSetup, base: &setup::M
     let k = units.mm();
     let len = |key: &str, mm: f64| length_mm(p, key, mm, k);
     let m = setup::MachineSetup {
+        wrap_diameter: Some(len("wrap_diameter", base.wrap_diameter.unwrap_or_default())?).filter(|d| *d != 0.0),
+        wrap_axis: choice(p, "wrap_axis", &word(base.wrap_axis), "x, y")?,
         safe_z: len("safe_z", base.safe_z)?,
         plunge_gap: Some(len("plunge_gap", base.plunge_gap.unwrap_or(base.safe_z.min(2.0)))?),
         home_x: len("home_x", base.home_x)?,
@@ -561,6 +710,136 @@ pub fn machine_setup_from_form(p: &Value, job: &setup::JobSetup, base: &setup::M
 
 #[cfg(test)]
 mod tests {
+
+    fn inlay_of(p: &Value) -> (ops::InlayParams, InlayPart) {
+        match toolpath_kind_from_form(toolpath("v-carve-inlay").unwrap(), p, 1.0).unwrap() {
+            Kind::Inlay { inlay, part, .. } => (inlay, part),
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn an_inlay_form_takes_the_glue_gap_and_surface_clearance() {
+        let (ip, part) = inlay_of(&json!({"part": "pair", "pocket_depth": 4, "glue_gap": 0.3, "surface_clearance": 1.5}));
+        assert_eq!(part, InlayPart::Pair);
+        assert!((ip.start_depth - 3.7).abs() < 1e-12 && ip.male_depth == 1.5);
+        // A pair with nothing set takes the form's defaults.
+        let (ip, _) = inlay_of(&json!({"part": "pair"}));
+        assert!((ip.glue_gap() - INLAY_GLUE_GAP).abs() < 1e-12 && ip.surface_clearance() == INLAY_SURFACE_CLEARANCE);
+        // Both kinds of setting, saying different things, is a mistake to point out, not to guess at.
+        let both = json!({"part": "pair", "pocket_depth": 3, "glue_gap": 0.5, "start_depth": 2.8});
+        assert!(toolpath_kind_from_form(toolpath("v-carve-inlay").unwrap(), &both, 1.0).is_err());
+        let mut upgraded = both.clone();
+        upgrade_inlay("v-carve-inlay", &mut upgraded);
+        assert_eq!(upgraded, both, "left for the reading to refuse");
+        // An older script's fields win over the gaps' defaults filled in beside them, or agreeing gaps.
+        let inch = json!({"units": "in", "part": "male", "pocket_depth": 3.0 / 25.4, "start_depth": 2.8 / 25.4, "male_depth": 1.0 / 25.4,
+                          "glue_gap": 0.0118, "surface_clearance": 0.0591});
+        let mut up = inch.clone();
+        upgrade_inlay("v-carve-inlay", &mut up);
+        assert!((up["glue_gap"].as_f64().unwrap() - 0.2 / 25.4).abs() < 1e-12, "inch defaults filled in: {up}");
+        assert!((up["surface_clearance"].as_f64().unwrap() - 1.0 / 25.4).abs() < 1e-12 && up.get("start_depth").is_none(), "{up}");
+        for filled in [json!({"glue_gap": 0.3, "surface_clearance": 1.5}), json!({"glue_gap": 0.2, "surface_clearance": 1})] {
+            let mut f = json!({"part": "both", "pocket_depth": 3, "start_depth": 2.8, "male_depth": 1});
+            f.as_object_mut().unwrap().extend(filled.as_object().unwrap().clone());
+            let (ip, _) = inlay_of(&f);
+            assert!((ip.start_depth - 2.8).abs() < 1e-12 && ip.male_depth == 1.0, "{f}: {ip:?}");
+            upgrade_inlay("v-carve-inlay", &mut f);
+            assert!((f["glue_gap"].as_f64().unwrap() - 0.2).abs() < 1e-12 && f["surface_clearance"] == json!(1.0), "{f}");
+        }
+    }
+
+    #[test]
+    fn an_older_inlay_form_reads_and_reopens_as_the_same_cut() {
+        // Kept by an older Carvepath: start depth and plug depth, in inches; and a script's call
+        // with no depths at all (the old defaults, part both).
+        let mut old = json!({"units": "in", "part": "male", "pocket_depth": 0.2, "start_depth": 0.15, "male_depth": 0.1});
+        let entry = "v-carve-inlay";
+        upgrade_inlay(entry, &mut old);
+        assert_eq!(old["part"], "male");
+        assert!(old.get("start_depth").is_none() && old.get("male_depth").is_none());
+        assert!((old["glue_gap"].as_f64().unwrap() - 0.05).abs() < 1e-12 && old["surface_clearance"] == 0.1);
+        // Reopened in mm (Edit), then applied: the same start and plug depth as before.
+        in_units(entry, &mut old, Mm);
+        to_mm(entry, &mut old);
+        let (ip, part) = inlay_of(&old);
+        assert_eq!(part, InlayPart::Male);
+        assert!((ip.start_depth - 0.15 * 25.4).abs() < 1e-3 && (ip.male_depth - 0.1 * 25.4).abs() < 1e-3, "{ip:?}");
+        // Read without the upgrade (another path), the older keys still give that cut.
+        let (direct, _) = inlay_of(&json!({"part": "male", "pocket_depth": 5.08, "start_depth": 3.81, "male_depth": 2.54}));
+        assert!((direct.start_depth - 3.81).abs() < 1e-12 && direct.male_depth == 2.54);
+
+        let mut bare = json!({"pocket_depth": 5});
+        upgrade_inlay(entry, &mut bare);
+        assert_eq!(bare, json!({"pocket_depth": 5.0, "glue_gap": 2.5, "surface_clearance": 5.0, "part": "both"}));
+        let (ip, part) = inlay_of(&bare);
+        assert_eq!((ip.start_depth, ip.male_depth, part), (2.5, 5.0, InlayPart::Both));
+        // A gap form, or another toolpath's, is left as it is.
+        let mut new = json!({"part": "pair", "glue_gap": 0.3});
+        upgrade_inlay(entry, &mut new);
+        assert_eq!(new, json!({"part": "pair", "glue_gap": 0.3}));
+        let mut other = json!({"start_depth": 1});
+        upgrade_inlay("v-carve", &mut other);
+        assert_eq!(other, json!({"start_depth": 1}));
+    }
+
+    #[test]
+    fn wrap_diameter_round_trips_in_design_units_and_defaults_to_planar() {
+        let job = setup::JobSetup { units: JobUnits::In, ..Default::default() };
+        let base = setup::MachineSetup::default();
+        let legacy = serde_json::to_value(base).unwrap();
+        assert!(legacy.get("wrap_diameter").is_none());
+        let old: setup::MachineSetup = serde_json::from_value(legacy).unwrap();
+        assert_eq!(old.wrap_diameter, None);
+        let fields = json!({"post":"masso", "return_home":false, "wrap_diameter":2});
+        let m = machine_setup_from_form(&fields, &job, &old).unwrap();
+        assert_eq!(m.wrap_diameter, Some(50.8));
+        assert_eq!(machine_setup_from_form(&json!({}), &job, &m).unwrap().wrap_diameter, Some(50.8));
+        assert!(machine_setup_from_form(&json!({"wrap_diameter":-1}), &job, &m).is_err());
+        assert_eq!(machine_setup_from_form(&json!({"wrap_diameter":0}), &job, &m).unwrap().wrap_diameter, None);
+    }
+
+    #[test]
+    fn wrap_axis_round_trips_and_the_form_offers_both_axes() {
+        use setup::WrapAxis;
+        let job = setup::JobSetup::default();
+        let base = setup::MachineSetup { dialect: setup::Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), ..Default::default() };
+        assert_eq!(machine_setup_from_form(&json!({}), &job, &base).unwrap().wrap_axis, WrapAxis::X, "base saves: X");
+        let y = machine_setup_from_form(&json!({"wrap_axis":"Y"}), &job, &base).unwrap();
+        assert_eq!(y.wrap_axis, WrapAxis::Y);
+        assert_eq!(machine_setup_from_form(&json!({"output_units":"inch"}), &job, &y).unwrap().wrap_axis, WrapAxis::Y, "kept on other edits");
+        let saved: setup::MachineSetup = serde_json::from_value(serde_json::to_value(y).unwrap()).unwrap();
+        assert_eq!(saved, y);
+        assert!(machine_setup_from_form(&json!({"wrap_axis":"z"}), &job, &base).is_err());
+        let manifest: Value = serde_json::from_str(include_str!("../../../packaging/plugin/plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let form = entries.iter().find(|c| c["name"] == "material-setup").unwrap();
+        let field = &form["input_schema"]["properties"]["wrap_axis"];
+        let offered: Vec<&str> = field["oneOf"].as_array().unwrap().iter().map(|o| o["const"].as_str().unwrap()).collect();
+        assert_eq!(offered, [word(WrapAxis::X), word(WrapAxis::Y)]);
+        assert_eq!(field["default"], "x");
+    }
+
+    #[test]
+    fn rotary_axis_zero_is_explicit_and_persists_in_both_job_units() {
+        use setup::ZZero;
+        let manifest: Value = serde_json::from_str(include_str!("../../../packaging/plugin/plugin.json")).unwrap();
+        let entries = manifest["runtime"]["entries"].as_array().unwrap();
+        let form = entries.iter().find(|entry| entry["name"] == "job-setup").unwrap();
+        let field = &form["input_schema"]["properties"]["z_zero"];
+        assert_eq!(field["default"], "surface");
+        let offered: Vec<_> = field["oneOf"].as_array().unwrap().iter().map(|o| o["const"].as_str().unwrap()).collect();
+        assert_eq!(offered, ["surface", "bed", "axis"]);
+        for units in ["mm", "in"] {
+            let base = setup::JobSetup::default();
+            let axis = job_setup_from_form(&json!({"units": units, "z_zero": "axis"}), &base).unwrap();
+            assert_eq!(axis.z_zero, ZZero::Axis);
+            assert_eq!(job_setup_from_form(&json!({}), &axis).unwrap().z_zero, ZZero::Axis);
+            let saved: setup::JobSetup = serde_json::from_value(serde_json::to_value(axis).unwrap()).unwrap();
+            assert_eq!(saved, axis);
+            assert_eq!(job_setup_from_form(&json!({"z_zero": "surface"}), &axis).unwrap().z_zero, ZZero::Surface);
+        }
+    }
 
     #[test]
     fn the_name_field_always_shows_the_toolpath_s_name() {
@@ -617,6 +896,28 @@ mod tests {
     }
 
     #[test]
+    fn a_3d_form_cuts_side_1_unless_it_says_side_2() {
+        use carvepath_engine::relief::CutSide;
+        for entry in ["3d-roughing", "3d-finishing"] {
+            let t = toolpath(entry).unwrap();
+            let side = |p: Value| toolpath_kind_from_form(t, &p, 1.0).map(|k| k.cut_side());
+            assert_eq!(side(json!({})).unwrap(), CutSide::One);
+            assert_eq!(side(json!({ "side": "" })).unwrap(), CutSide::One);
+            assert_eq!(side(json!({ "side": "1" })).unwrap(), CutSide::One);
+            assert_eq!(side(json!({ "side": "2" })).unwrap(), CutSide::Two);
+            assert_eq!(side(json!({ "side": 2 })).unwrap(), CutSide::Two, "a script's number");
+            // Never quietly side 1: a value it can't read is refused.
+            for bad in [json!("3"), json!(0), json!("bottom"), json!(2.5), json!(true)] {
+                assert!(side(json!({ "side": bad })).is_err(), "{bad}");
+            }
+        }
+        // The forms offer exactly sides 1 and 2.
+        let manifest: Value = serde_json::from_str(include_str!("../../../packaging/plugin/plugin.json")).unwrap();
+        let offered: Vec<&str> = manifest["$defs"]["cut_side"]["oneOf"].as_array().unwrap().iter().map(|o| o["const"].as_str().unwrap()).collect();
+        assert_eq!(offered, ["1", "2"]);
+    }
+
+    #[test]
     fn every_toolpath_form_makes_its_toolpath_from_its_defaults() {
         for t in TOOLPATHS {
             let p = if t.source == Source::Image { json!({ "image": "a.png" }) } else { json!({}) };
@@ -663,6 +964,49 @@ mod tests {
         assert!(tool(json!({ "tool_type": "drill" })).is_err(), "fluting offers no drill");
         let rough = toolpath("3d-roughing").unwrap();
         assert_eq!(toolpath_kind_from_form(rough, &json!({}), 1.0).unwrap().tool().kind, ToolKind::EndMill);
+    }
+
+    #[test]
+    fn a_3d_toolpaths_machining_boundary_comes_from_its_form() {
+        for entry in ["3d-roughing", "3d-finishing"] {
+            let t = toolpath(entry).unwrap();
+            let boundary = |p: Value| toolpath_kind_from_form(t, &p, 1.0).map(|k| k.boundary().cloned().unwrap());
+            // A form without the fields (made before them): the model, no offset.
+            assert!(boundary(json!({})).unwrap().is_default());
+            let b = boundary(json!({ "boundary": "material", "boundary_offset": -2.5 })).unwrap();
+            assert_eq!((b.kind, b.offset), (BoundaryKind::Material, -2.5));
+            assert_eq!(boundary(json!({ "boundary": "sketch" })).unwrap().kind, BoundaryKind::Sketch);
+            assert!(boundary(json!({ "boundary": "stock" })).is_err());
+            // The offset is a length, typed in the job's units.
+            let mut p = json!({ "units": "in", "boundary_offset": 0.125 });
+            to_mm(entry, &mut p);
+            assert!((boundary(p).unwrap().offset - 3.175).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn relief_forms_read_the_strategy_and_raster_angle() {
+        let rough = toolpath("3d-roughing").unwrap();
+        let fin = toolpath("3d-finishing").unwrap();
+        let r = |p: Value| match toolpath_kind_from_form(rough, &p, 1.0) {
+            Ok(Kind::Roughing3d(p)) => Ok((p.strategy, p.raster_angle_deg)),
+            Ok(_) => panic!("not roughing"),
+            Err(e) => Err(e),
+        };
+        // Forms from before the settings: Z level, no angle.
+        assert_eq!(r(json!({})).unwrap(), (RoughStrategy::ZLevel, 0.0));
+        assert_eq!(r(json!({ "strategy": "raster", "raster_angle_deg": 37.5 })).unwrap(), (RoughStrategy::Raster, 37.5));
+        assert!(r(json!({ "strategy": "spiral" })).is_err());
+        let f = |p: Value| match toolpath_kind_from_form(fin, &p, 1.0) {
+            Ok(Kind::Finishing3d(p)) => (p.direction, p.raster_angle_deg),
+            _ => panic!("not finishing"),
+        };
+        assert_eq!(f(json!({})), (RasterDir::X, 0.0));
+        assert_eq!(f(json!({ "direction": "xy", "raster_angle_deg": -15 })), (RasterDir::Xy, -15.0));
+        // An angle is not a length: inch forms keep it.
+        let mut p = json!({ "units": "in", "raster_angle_deg": 30.0, "allowance": 0.02 });
+        to_mm("3d-roughing", &mut p);
+        assert_eq!(p["raster_angle_deg"], 30.0);
     }
 
     #[test]

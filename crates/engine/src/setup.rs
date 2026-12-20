@@ -24,13 +24,14 @@ pub enum Datum {
     Center,
 }
 
-/// Where Z0 is: the top of the material, or the machine bed (the material's underside).
+/// Where Z0 is. The cylinder axis is only valid for a supported rotary setup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ZZero {
     #[default]
     Surface,
     Bed,
+    Axis,
 }
 
 /// Cut from one side, or from both with the material turned over in between.
@@ -131,6 +132,10 @@ pub struct JobSetup {
     pub model_position: Option<ModelPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_gap: Option<f64>,
+    /// Width and height as typed, mm, kept while a wrap saves one turn of the cylinder in place
+    /// of the size around it (see [`JobSetup::saved_for`]). None: width and height are as typed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typed_size: Option<[f64; 2]>,
 }
 
 impl Default for JobSetup {
@@ -153,6 +158,7 @@ impl Default for JobSetup {
             resolution: Resolution::Standard,
             model_position: None,
             model_gap: None,
+            typed_size: None,
         }
     }
 }
@@ -179,7 +185,7 @@ impl JobSetup {
     /// side 2 (Z0 on the surface) or on top (Z0 on the bed).
     pub fn z_shift_for(&self, side: Side) -> f64 {
         let normal = match self.z_zero {
-            ZZero::Surface => 0.0,
+            ZZero::Surface | ZZero::Axis => 0.0,
             ZZero::Bed => self.thickness,
         };
         match side {
@@ -201,6 +207,9 @@ impl JobSetup {
     pub fn check(&self) -> Result<(), String> {
         if self.model_gap.is_some_and(|g| !(g.is_finite() && g >= 0.0)) {
             return Err("the model's gap must be 0 or more".into());
+        }
+        if self.typed_size.is_some_and(|t| !t.iter().all(|v| v.is_finite() && *v > 0.0)) {
+            return Err("the material's typed size must be more than 0".into());
         }
         for (v, what) in [(self.width, "width"), (self.height, "height"), (self.thickness, "thickness")] {
             if !(v.is_finite() && v > 0.0) {
@@ -292,6 +301,86 @@ pub struct MachineSetup {
     /// The controller the G-code is written for. Setups from before it existed: GRBL.
     #[serde(default)]
     pub dialect: Dialect,
+    /// The cylinder's diameter for a MASSO wrap, mm. Absent for planar jobs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrap_diameter: Option<f64>,
+    /// The machine axis the cylinder lies along. Kept only when not X, so X saves are unchanged.
+    #[serde(default, skip_serializing_if = "WrapAxis::is_x")]
+    pub wrap_axis: WrapAxis,
+}
+
+/// The machine axis a wrapped cylinder lies along. The other developed axis drives A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WrapAxis {
+    /// Developed X is axial, developed Y turns A (Vectric WrapY2A).
+    #[default]
+    X,
+    /// Developed Y is axial, developed X turns A (Vectric WrapX2A).
+    Y,
+}
+
+impl WrapAxis {
+    pub fn is_x(&self) -> bool {
+        *self == WrapAxis::X
+    }
+    /// The developed axes as letters: (along the cylinder, around it).
+    pub fn letters(self) -> (char, char) {
+        match self {
+            WrapAxis::X => ('X', 'Y'),
+            WrapAxis::Y => ('Y', 'X'),
+        }
+    }
+}
+
+impl MachineSetup {
+    /// One turn of the wrapped cylinder, mm: the developed sheet's size around it. None for a
+    /// planar job.
+    pub fn circumference(&self) -> Option<f64> {
+        self.wrap_diameter.map(|d| std::f64::consts::PI * d)
+    }
+}
+
+impl JobSetup {
+    /// The material as `m` cuts it. For a wrap, the developed sheet is one turn of the cylinder
+    /// around it (π × diameter) whatever size was typed or saved; the length along it is kept.
+    pub fn sized_for(mut self, m: &MachineSetup) -> JobSetup {
+        if let Some(c) = m.circumference() {
+            match m.wrap_axis {
+                WrapAxis::X => self.height = c,
+                WrapAxis::Y => self.width = c,
+            }
+        }
+        self
+    }
+    /// Width and height as the user typed them.
+    pub fn typed(&self) -> [f64; 2] {
+        self.typed_size.unwrap_or([self.width, self.height])
+    }
+    /// The Job Setup as saved with Machine Setup `m`. Wrapped, the size around the cylinder is
+    /// saved as one turn, so an exporter from before the sheet followed the diameter (which bounds
+    /// paths by the saved sheet) refuses what would run past one turn instead of writing it; the
+    /// typed size is kept beside it, so turning the wrap off or changing the cylinder axis brings
+    /// the typed sizes back. Planar: the typed size, as before.
+    pub fn saved_for(self, m: Option<&MachineSetup>) -> JobSetup {
+        let [width, height] = self.typed();
+        let typed = JobSetup { width, height, typed_size: None, ..self };
+        match m.filter(|m| m.wrap_diameter.is_some()) {
+            Some(m) => JobSetup { typed_size: Some([width, height]), ..typed.sized_for(m) },
+            None => typed,
+        }
+    }
+}
+
+impl Setup {
+    /// The Job Setup with a wrapped job's sheet sized from the cylinder: what Job Setup shows,
+    /// Draw the material draws and the setup saves. None without a Job Setup.
+    pub fn sheet(&self) -> Option<JobSetup> {
+        self.job.map(|j| match self.machine {
+            Some(m) => j.sized_for(&m),
+            None => j,
+        })
+    }
 }
 
 impl Setup {
@@ -332,6 +421,8 @@ impl Default for MachineSetup {
             spindle_delay_s: 0.0,
             spindle_start: None,
             dialect: Dialect::Grbl,
+            wrap_diameter: None,
+            wrap_axis: WrapAxis::X,
         }
     }
 }
@@ -346,6 +437,14 @@ impl MachineSetup {
         }
     }
     pub fn check(&self) -> Result<(), String> {
+        if let Some(d) = self.wrap_diameter {
+            if !d.is_finite() || d <= 0.0 {
+                return Err("wrap diameter must be positive".into());
+            }
+            if self.dialect != Dialect::Masso || self.tool_change != ToolChange::Pause || self.return_home {
+                return Err("wrapping requires MASSO, manual tool change and Return Home off".into());
+            }
+        }
         if !(self.safe_z.is_finite() && self.safe_z > 0.0) {
             return Err("safe Z must be above the material (more than 0)".into());
         }
@@ -402,6 +501,19 @@ pub struct Setup {
 }
 
 impl Setup {
+    /// Refuse an axis datum without a supported cylinder before any metadata or output changes.
+    pub fn check_axis_zero(&self) -> Result<(), String> {
+        if self.job.is_some_and(|j| j.z_zero == ZZero::Axis) {
+            let j = self.job.ok_or("axis Z0 needs Job Setup")?;
+            let m = self.machine.ok_or("axis Z0 needs a MASSO wrap in Machine Setup")?;
+            if m.wrap_diameter.is_none() || j.double_sided() || j.use_offset || j.datum != Datum::LowerLeft {
+                return Err("axis Z0 needs a single-sided MASSO cylinder, lower-left datum and no offset".into());
+            }
+            m.check()?;
+        }
+        Ok(())
+    }
+
     /// The laser's settings, or the defaults (the xTool D1 Pro's) before any are saved.
     pub fn laser_or_default(&self) -> crate::laser::LaserSetup {
         self.laser.unwrap_or_default()
@@ -427,19 +539,173 @@ impl Setup {
     }
 }
 
-/// The setup from the design's metadata object.
-pub fn stored(metadata: &Value) -> Setup {
-    metadata.get(METADATA_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
+/// Only an absent setup means a new design. Never replace malformed metadata
+/// with defaults when rewriting a job or changing its output units.
+pub fn stored(metadata: &Value) -> Result<Setup, String> {
+    let setup = stored_alone(metadata)?;
+    setup.check_axis_zero()?;
+    let raw_paths = crate::job::stored(metadata).map(|job| &job["toolpaths"]);
+    let relief_in = |list: &Value| list.as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "rotary_relief"));
+    if raw_paths.is_some_and(|paths| paths.is_array() && relief_in(paths)) {
+        return Err("rotary relief requires its dedicated cylinder-axis tag".into());
+    }
+    if let Some(paths) = raw_paths.and_then(Value::as_object) {
+        let wrap = setup.machine.filter(|m| m.wrap_diameter.is_some());
+        if paths.len() == 1 && paths.contains_key(crate::job::UNDERSIDE_TAG) {
+            if paths.values().any(relief_in) {
+                return Err("rotary relief cannot use the underside 3D tag".into());
+            }
+            if wrap.is_some() {
+                return Err("side 2 3D toolpaths can't be cut in a wrapped (rotary) job".into());
+            }
+            return Ok(setup);
+        }
+        if let Some((axis, _)) = dropped_wrap(metadata) {
+            return Err(dropped_wrap_message(axis, &setup));
+        }
+        let Some(m) = wrap else {
+            return Err("rotary toolpaths require a wrap diameter in Machine Setup".into());
+        };
+        // A list saved for one cylinder axis must never be posted for the other.
+        let tag = crate::job::rotary_tag(m.wrap_axis);
+        let relief = crate::job::rotary_relief_tag(m.wrap_axis);
+        if paths.len() != 1 || !(paths.contains_key(tag) || paths.contains_key(relief)) {
+            return Err(format!("rotary toolpaths were not saved for a cylinder along {}", if m.wrap_axis.is_x() { "X" } else { "Y" }));
+        }
+        if let Some(list) = paths.get(relief) {
+            if !list.as_array().is_some_and(|items| items.len() == 1 && items[0]["type"] == "rotary_relief") {
+                return Err("dedicated rotary relief tag requires exactly one relief operation".into());
+            }
+        } else if paths.values().any(relief_in) {
+            return Err("rotary relief payload cannot use the ordinary rotary tag".into());
+        }
+    }
+    Ok(setup)
 }
 
-/// The setup from a `document.metadata` or `document.inspect` reply as text, without parsing the
-/// rest of it (kept images can make the reply large, and a dialog hook has a small budget).
-pub fn stored_in_reply(reply: &str) -> Setup {
-    let key = format!("\"{METADATA_KEY}\"");
-    let Some(at) = reply.find(&key) else { return Setup::default() };
-    let rest = reply[at + key.len()..].trim_start();
-    let Some(rest) = rest.strip_prefix(':') else { return Setup::default() };
-    serde_json::Deserializer::from_str(rest).into_iter::<Setup>().next().and_then(Result::ok).unwrap_or_default()
+#[cfg(test)]
+#[test]
+fn relief_payload_requires_one_matching_dedicated_tag() {
+    let tagged = |tag: &str, items: Value| {
+        let mut value = serde_json::json!({});
+        value[tag] = items;
+        value
+    };
+    for axis in [WrapAxis::X, WrapAxis::Y] {
+        let job = JobSetup {
+            width: if axis == WrapAxis::X { 80.0 } else { 40.0 * std::f64::consts::PI },
+            height: if axis == WrapAxis::Y { 80.0 } else { 40.0 * std::f64::consts::PI },
+            thickness: 20.0,
+            z_zero: ZZero::Axis,
+            ..JobSetup::default()
+        };
+        let machine =
+            MachineSetup { dialect: Dialect::Masso, wrap_diameter: Some(40.0), wrap_axis: axis, return_home: false, ..MachineSetup::default() };
+        let setup = Setup { job: Some(job), machine: Some(machine), ..Setup::default() };
+        let relief = serde_json::json!({"type":"rotary_relief"});
+        let ordinary = serde_json::json!({"type":"profile"});
+        let mut meta = serde_json::json!({});
+        meta[METADATA_KEY] = serde_json::json!(setup);
+        let mut check = |paths: Value, expected: bool| {
+            meta[crate::job::METADATA_KEY]["toolpaths"] = paths;
+            assert_eq!(stored(&meta).is_ok(), expected, "axis {axis:?}");
+        };
+        check(serde_json::json!([relief]), false);
+        check(tagged(crate::job::rotary_tag(axis), serde_json::json!([relief])), false);
+        check(tagged(crate::job::UNDERSIDE_TAG, serde_json::json!([relief])), false);
+        check(tagged(crate::job::rotary_relief_tag(axis), serde_json::json!([])), false);
+        check(tagged(crate::job::rotary_relief_tag(axis), serde_json::json!([ordinary])), false);
+        check(tagged(crate::job::rotary_relief_tag(axis), serde_json::json!([relief, ordinary])), false);
+        check(serde_json::json!({"rotary_relief_x": [relief], "rotary_relief_y": [relief]}), false);
+        let other = if axis == WrapAxis::X { WrapAxis::Y } else { WrapAxis::X };
+        check(tagged(crate::job::rotary_relief_tag(other), serde_json::json!([relief])), false);
+        check(tagged(crate::job::rotary_relief_tag(axis), serde_json::json!([relief])), true);
+        check(serde_json::json!([ordinary]), true);
+    }
+}
+
+/// The setup on its own: read and checked, but not yet matched to the toolpath list's tag.
+fn stored_alone(metadata: &Value) -> Result<Setup, String> {
+    let setup: Setup = match metadata.get(METADATA_KEY) {
+        None => Setup::default(),
+        Some(v) if v.is_object() => serde_json::from_value(v.clone()).map_err(|e| format!("invalid Carvepath setup: {e}"))?,
+        Some(_) => return Err("invalid Carvepath setup: expected an object".into()),
+    };
+    if let Some(j) = setup.job {
+        j.check()?;
+    }
+    if let Some(m) = setup.machine {
+        m.check()?;
+    }
+    if let Some(l) = setup.laser {
+        l.check()?;
+    }
+    Ok(setup)
+}
+
+/// A design whose toolpath list carries one cylinder's tag, and nothing else, while its Machine
+/// Setup no longer describes that wrap: which cylinder, and the setup as stored (otherwise valid).
+/// Older builds keep the tag but drop what they don't know when they re-save the setup:
+/// - Y lists: an X-only build drops the axis, a planar build the axis and the diameter.
+/// - X lists: a planar build drops the diameter. (Empty X lists are saved untagged, so an older
+///   build leaves those an ordinary planar design that a Machine Setup save makes X again.)
+///
+/// The tag still says which cylinder the toolpaths were made for, so Machine Setup may restore
+/// that wrap (see `MachineSetup::restores_wrap`). Every other reader keeps refusing the design.
+/// An X list whose setup names a Y cylinder without a diameter is no older build's doing, and is
+/// not offered a restore.
+pub fn dropped_wrap(metadata: &Value) -> Option<(WrapAxis, Setup)> {
+    let paths = crate::job::stored(metadata)?.get("toolpaths")?.as_object()?;
+    let [(tag, list)] = paths.iter().collect::<Vec<_>>()[..] else { return None };
+    if !list.is_array() {
+        return None;
+    }
+    let axis = [WrapAxis::X, WrapAxis::Y].into_iter().find(|&a| crate::job::rotary_tag(a) == tag)?;
+    let setup = stored_alone(metadata).ok()?;
+    let m = setup.machine;
+    let dropped = match axis {
+        WrapAxis::Y => !m.is_some_and(|m| m.wrap_diameter.is_some() && m.wrap_axis == WrapAxis::Y),
+        WrapAxis::X => m.is_none_or(|m| m.wrap_diameter.is_none() && m.wrap_axis == WrapAxis::X),
+    };
+    dropped.then_some((axis, setup))
+}
+
+/// The axis as the Machine Setup form names it.
+fn along(axis: WrapAxis) -> &'static str {
+    if axis.is_x() { "X" } else { "Y" }
+}
+
+/// Why a design `dropped_wrap` found can't be read, and how to restore it.
+fn dropped_wrap_message(axis: WrapAxis, s: &Setup) -> String {
+    let a = along(axis);
+    let what = if axis == WrapAxis::Y && s.machine.is_some_and(|m| m.wrap_diameter.is_some()) {
+        "rotary toolpaths were not saved for a cylinder along X but along Y, and Machine Setup no longer says Y".to_string()
+    } else {
+        format!(
+            "rotary toolpaths require a wrap diameter in Machine Setup: they were saved for a cylinder along {a}, and Machine Setup no longer has one"
+        )
+    };
+    let choose = if axis.is_x() { "keep Along X" } else { "choose Along Y" };
+    format!(
+        "{what} (an older Carvepath build may have re-saved it). To restore it, open Machine Setup, {choose}, \
+         enter the cylinder's diameter and tick Restore the cylinder along {a}; or Undo the older build's change"
+    )
+}
+
+impl MachineSetup {
+    /// Whether this Machine Setup may replace a setup `dropped_wrap` found for a cylinder along
+    /// `axis`: a complete, valid MASSO wrap on that cylinder. Anything else would read the
+    /// toolpaths as something they weren't made for.
+    pub fn restores_wrap(&self, axis: WrapAxis) -> Result<(), String> {
+        self.check()?;
+        if self.wrap_diameter.is_none() || self.wrap_axis != axis {
+            let a = along(axis);
+            return Err(format!(
+                "this design's toolpaths were saved for a MASSO cylinder along {a}: restore it with Along {a} and the cylinder's diameter, or Undo the older build's change"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Move side-1 operations from design coordinates (Z0 on the material top) to the machine's.
@@ -542,6 +808,8 @@ pub struct Syntax {
     pub m6: bool,
     /// After `T.. M6`, `G43 H..` applies the tool table's length for that tool.
     pub tool_offset: bool,
+    /// Extra startup commands before the first motion.
+    pub start_codes: &'static [&'static str],
     /// The extension of its files, without the dot.
     pub extension: &'static str,
 }
@@ -567,6 +835,7 @@ impl Syntax {
         one_code_per_line: false,
         m6: true,
         tool_offset: false,
+        start_codes: &[],
         extension: "nc",
     };
 }
@@ -610,8 +879,9 @@ impl Dialect {
             // G4 P is seconds or milliseconds by a General Config checkbox (Mach3, UCCNC): seconds,
             // as NIST's G-code has it. A tool's length comes from the tool table with G43 H.
             Dialect::Mach => Syntax { tool_offset: true, extension: "tap", ..g },
-            // G04 P is milliseconds. M6 measures the new tool and sets its offset itself, so no G43.
-            Dialect::Masso => Syntax { dwell: Dwell::PMillis, ..g },
+            // G04 P is milliseconds. Stop the spindle before the first M6 and explicitly select
+            // units-per-minute feed mode in case the previous program used inverse time.
+            Dialect::Masso => Syntax { dwell: Dwell::PMillis, start_codes: &["M05", "G94"], ..g },
             // M6 loads the tool; G43 H applies its length from the tool table.
             Dialect::LinuxCnc => Syntax { tool_offset: true, end: Some("M2"), extension: "ngc", ..g },
             // ; comments, M117 messages, G4 P in milliseconds, one command a line, no M6 or M30.

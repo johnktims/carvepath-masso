@@ -25,6 +25,7 @@
       "sketch.options",
       "sketch.line3d",
       "sketch.finish",
+      "sketch.set_color",
       "timeline.delete",
       "inspect.measure",
       "view.pick",
@@ -139,6 +140,11 @@
                   "const": "bed",
                   "title": "Machine bed",
                   "x-solidcraft-icon": "icons/options/z-bed.svg"
+                },
+                {
+                  "const": "axis",
+                  "title": "Cylinder axis (rotary)",
+                  "x-solidcraft-icon": "icons/options/z-surface.svg"
                 }
               ],
               "description": "Where Z0 is: where you touch off the tool",
@@ -418,6 +424,41 @@
               ],
               "description": "The controller the G-code is written for: its comments, pauses, dwells, tool changes and file extension",
               "x-solidcraft-section": "Post Processor"
+            },
+            "wrap_diameter": {
+              "type": "number",
+              "title": "MASSO wrap diameter (0 for planar)",
+              "default": 0,
+              "description": "One Profile on a cylinder along the chosen axis. The sheet around it is one turn (π × diameter); closed shapes must fit in one turn. Lower left, surface or cylinder-axis Z0. Manual tool, Return Home off. Home coordinates ignored.",
+              "x-solidcraft-unit-from": "units"
+            },
+            "wrap_axis": {
+              "type": "string",
+              "title": "MASSO cylinder axis",
+              "default": "x",
+              "oneOf": [
+                {
+                  "const": "x",
+                  "title": "Along X: +Y turns negative A (WrapY2A)"
+                },
+                {
+                  "const": "y",
+                  "title": "Along Y: +X turns negative A (WrapX2A)"
+                }
+              ],
+              "description": "The machine axis the cylinder lies along. The Job Setup's width (along X) or height (along Y) is its length; the other side of the sheet is one turn, π × diameter."
+            },
+            "restore_x_wrap": {
+              "type": "boolean",
+              "title": "Restore the cylinder along X",
+              "default": false,
+              "description": "Shown only when this design's toolpaths were made for a cylinder along X whose diameter an older Carvepath build removed from Machine Setup. Restores a MASSO wrap along X with the diameter above; the toolpaths are kept unchanged."
+            },
+            "restore_y_wrap": {
+              "type": "boolean",
+              "title": "Restore the cylinder along Y",
+              "default": false,
+              "description": "Shown only when this design's toolpaths were made for a cylinder along Y that an older Carvepath build removed from Machine Setup. Restores a MASSO wrap along Y with the axis and diameter above; the toolpaths are kept unchanged."
             },
             "output_units": {
               "type": "string",
@@ -1077,7 +1118,7 @@
         "input_schema": {
           "x-solidcraft-preview": false,
           "type": "object",
-          "description": "Make the pocket and the matching plug of a V-carved inlay from the picked outlines.",
+          "description": "Make the pocket and the matching mirrored plug of a V-carved inlay from the picked outlines, with the same V-bit.",
           "properties": {
             "units": {
               "$ref": "#/$defs/units"
@@ -1095,47 +1136,66 @@
             "part": {
               "type": "string",
               "enum": [
+                "pair",
                 "both",
                 "female",
                 "male"
               ],
-              "default": "both",
-              "description": "Which part: the pocket (female), the plug (male, mirrored), or both, with the plug cut beside the pocket on its right",
+              "default": "pair",
+              "description": "Which part: pair, the pocket in the job's material and the plug from a second blank, exported as a file for each blank; both, in the job's material with the plug beside the pocket; or only the pocket (female) or the plug (male, mirrored)",
               "title": "Part",
               "x-solidcraft-section": "Inlay"
             },
             "pocket_depth": {
               "type": "number",
               "default": 5,
-              "description": "Female pocket depth",
+              "description": "Pocket depth: how deep the pocket's flat floor is",
               "x-solidcraft-unit-from": "units",
               "title": "Pocket depth"
             },
+            "glue_gap": {
+              "type": "number",
+              "default": 0.3,
+              "description": "Gap between the plug's face and the pocket's floor, for glue. More than 0 and less than the pocket depth; more than the floor ridge",
+              "x-solidcraft-unit-from": "units",
+              "title": "Glue gap"
+            },
+            "surface_clearance": {
+              "type": "number",
+              "default": 1.5,
+              "description": "Gap between the plug's carved floor and the pocket's surface: the plug stands this proud, to plane off. The plug is cut pocket depth - glue gap + this deep in its blank",
+              "x-solidcraft-unit-from": "units",
+              "title": "Surface clearance"
+            },
             "start_depth": {
               "type": "number",
-              "default": 2.5,
-              "description": "Male start depth (gap under the plug = pocket depth - start depth)",
+              "description": "Older scripts' name for the seat depth: pocket depth - glue gap. For older scripts; the dialog hides it",
               "x-solidcraft-unit-from": "units",
               "title": "Start depth"
             },
             "male_depth": {
               "type": "number",
-              "default": 5,
-              "description": "Male cut below its start depth",
+              "description": "Older scripts' name for the surface clearance. For older scripts; the dialog hides it",
               "x-solidcraft-unit-from": "units",
               "title": "Plug depth"
             },
             "margin": {
               "type": "number",
               "default": 5,
-              "description": "Background cleared around the plug. Trim the plug blank to this box: anything outside it stays full height and stops the plug seating",
+              "description": "Background cleared round the plug. Trim the plug blank inside it: anything outside it stays full height and stops the plug seating. At least 2 x surface clearance x tan(half the bit angle) clears the full surface clearance all round",
               "x-solidcraft-unit-from": "units",
               "title": "Margin"
+            },
+            "clear_tool": {
+              "type": "string",
+              "title": "Clearing tool",
+              "description": "End mill from the Tool Database that clears the floors, by its number on this machine (its number goes in the G-code); None: the diameter below, loaded by hand",
+              "x-solidcraft-choices": "hook"
             },
             "flat_tool_diameter": {
               "type": "number",
               "default": 3,
-              "description": "Flat end mill for clearing. Required for the plug (male): its background must be cleared flat so it can seat",
+              "description": "Clearing end mill's diameter when the clearing tool is None. Required for the plug: its background must be cleared flat so it can seat",
               "x-solidcraft-unit-from": "units",
               "title": "Clearing tool diameter"
             },
@@ -1143,7 +1203,8 @@
               "$ref": "#/$defs/stepover"
             },
             "stepdown": {
-              "$ref": "#/$defs/stepdown"
+              "$ref": "#/$defs/stepdown",
+              "description": "Clearing depth per layer (0: the clearing tool's pass depth, or full depth at once with None)"
             },
             "floor_ridge": {
               "$ref": "#/$defs/floor_ridge"
@@ -1182,6 +1243,73 @@
           {
             "kind": "menu",
             "name": "Inlay"
+          }
+        ],
+        "dialog_hook": true
+      },
+      {
+        "name": "round-square-stock",
+        "kind": "command",
+        "effect": "edit",
+        "input_schema": {
+          "x-solidcraft-preview": false,
+          "type": "object",
+          "description": "Round a measured square blank to the Machine Setup cylinder using axis Z0. Keep ends and workholding outside the useful length.",
+          "properties": {
+            "units": {
+              "$ref": "#/$defs/units"
+            },
+            "name": {
+              "$ref": "#/$defs/name"
+            },
+            "blank_side": {
+              "type": "number",
+              "title": "Measured square side",
+              "description": "Side of the original centered square blank, including its corners",
+              "default": 45,
+              "x-solidcraft-unit-from": "units"
+            },
+            "tool": {
+              "$ref": "#/$defs/tool"
+            },
+            "tool_diameter": {
+              "$ref": "#/$defs/tool_diameter",
+              "default": 6
+            },
+            "pass_depth": {
+              "$ref": "#/$defs/pass_depth",
+              "default": 2
+            },
+            "stepover": {
+              "type": "number",
+              "title": "Stepover",
+              "description": "Angular spacing as a fraction of the cutter diameter",
+              "default": 0.4
+            },
+            "feed": {
+              "$ref": "#/$defs/feed"
+            },
+            "plunge_feed": {
+              "$ref": "#/$defs/plunge_feed"
+            },
+            "rpm": {
+              "$ref": "#/$defs/rpm"
+            },
+            "preview": {
+              "$ref": "#/$defs/preview"
+            }
+          },
+          "x-solidcraft-icon": "icons/3d-roughing.svg",
+          "x-solidcraft-field-order": "declared"
+        },
+        "slots": [
+          {
+            "kind": "ribbon",
+            "name": "Round Square Stock"
+          },
+          {
+            "kind": "menu",
+            "name": "Round Square Stock"
           }
         ],
         "dialog_hook": true
@@ -1628,6 +1756,9 @@
             "body": {
               "$ref": "#/$defs/body"
             },
+            "side": {
+              "$ref": "#/$defs/cut_side"
+            },
             "tool": {
               "$ref": "#/$defs/tool"
             },
@@ -1649,14 +1780,39 @@
             "image_invert": {
               "$ref": "#/$defs/image_invert"
             },
+            "boundary": {
+              "$ref": "#/$defs/boundary"
+            },
+            "boundary_profiles": {
+              "$ref": "#/$defs/boundary_profiles"
+            },
+            "boundary_offset": {
+              "$ref": "#/$defs/boundary_offset"
+            },
             "allowance": {
               "$ref": "#/$defs/allowance",
               "default": 0.3,
               "description": "Material left over the model for finishing"
             },
+            "strategy": {
+              "type": "string",
+              "enum": [
+                "z_level",
+                "raster"
+              ],
+              "default": "z_level",
+              "title": "Strategy",
+              "description": "Z level: loops round the model at each level, ramping in. Raster: back-and-forth lines at each level that follow the model (suits shallow reliefs)"
+            },
+            "raster_angle_deg": {
+              "type": "number",
+              "default": 0,
+              "title": "Raster angle (°)",
+              "description": "Raster strategy: the lines' angle from X, degrees"
+            },
             "ramp_angle_deg": {
               "$ref": "#/$defs/ramp_angle_deg",
-              "description": "Ramp-in angle, degrees (0: plunge)"
+              "description": "Z level strategy: ramp-in angle, degrees (0: plunge)"
             },
             "scale": {
               "$ref": "#/$defs/scale"
@@ -1731,7 +1887,7 @@
         "input_schema": {
           "x-solidcraft-preview": false,
           "type": "object",
-          "description": "Finish the surface of a body or a height image in close parallel passes.",
+          "description": "Finish a body or height image, or select a periodic cylindrical radius grid for a pre-roughed rotary blank.",
           "properties": {
             "units": {
               "$ref": "#/$defs/units"
@@ -1739,8 +1895,24 @@
             "name": {
               "$ref": "#/$defs/name"
             },
+            "grid_file": {
+              "type": "string",
+              "title": "Rotary radius grid JSON",
+              "description": "Optional. Select a carvepath-rotary-radius-grid-v1 JSON file in the images folder. Its validated source is embedded in the design; replace the file and use Redraw changed to rebuild.",
+              "on_change": "3d-finishing"
+            },
+            "stock_allowance": {
+              "type": "number",
+              "title": "Declared radial stock above target",
+              "description": "For a rotary radius grid only: pre-roughed stock from 0 to 0.2 mm above the target. This declaration does not confirm physical stock.",
+              "default": 0.2,
+              "x-solidcraft-unit-from": "units"
+            },
             "body": {
               "$ref": "#/$defs/body"
+            },
+            "side": {
+              "$ref": "#/$defs/cut_side"
             },
             "tool": {
               "$ref": "#/$defs/tool"
@@ -1764,6 +1936,15 @@
             "image_invert": {
               "$ref": "#/$defs/image_invert"
             },
+            "boundary": {
+              "$ref": "#/$defs/boundary"
+            },
+            "boundary_profiles": {
+              "$ref": "#/$defs/boundary_profiles"
+            },
+            "boundary_offset": {
+              "$ref": "#/$defs/boundary_offset"
+            },
             "direction": {
               "$ref": "#/$defs/direction",
               "enum": [
@@ -1773,6 +1954,12 @@
               ],
               "default": "x",
               "description": "Raster lines along X, along Y, or X then Y"
+            },
+            "raster_angle_deg": {
+              "type": "number",
+              "default": 0,
+              "title": "Raster angle (°)",
+              "description": "Turns the raster: X lines run at this angle from X, Y lines 90° more (to follow the grain), degrees"
             },
             "allowance": {
               "$ref": "#/$defs/allowance",
@@ -2741,7 +2928,8 @@
         "label": "Relief",
         "entries": [
           "3d-roughing",
-          "3d-finishing"
+          "3d-finishing",
+          "round-square-stock"
         ],
         "icon": "icons/family-relief.svg"
       },
@@ -2998,6 +3186,22 @@
         ]
       }
     },
+    "cut_side": {
+      "type": "string",
+      "default": "1",
+      "oneOf": [
+        {
+          "const": "1",
+          "title": "Side 1 (the top)"
+        },
+        {
+          "const": "2",
+          "title": "Side 2 (the underside, once turned over)"
+        }
+      ],
+      "description": "The face it cuts. Side 2 (a double-sided job) reads the body from below, its carved face turned down, and goes in the side 2 files, mirrored for the flip",
+      "title": "Side"
+    },
     "image": {
       "type": "string",
       "default": "",
@@ -3054,9 +3258,50 @@
     "top_offset": {
       "type": "number",
       "default": 0,
-      "description": "How far below the stock top the model's highest point sits",
+      "description": "How far into the material, from the face it cuts, the model's nearest point sits",
       "x-solidcraft-unit-from": "units",
       "title": "Top offset"
+    },
+    "boundary": {
+      "type": "string",
+      "default": "model",
+      "oneOf": [
+        {
+          "const": "model",
+          "title": "Model"
+        },
+        {
+          "const": "material",
+          "title": "Material"
+        },
+        {
+          "const": "sketch",
+          "title": "Sketch shapes"
+        }
+      ],
+      "title": "Machining boundary",
+      "description": "Where the tool's centre may go: the model's area (never past the material), the whole material, or closed sketch shapes picked below"
+    },
+    "boundary_profiles": {
+      "type": "array",
+      "title": "Boundary shapes",
+      "description": "Sketch shapes to machine inside, their holes left out: pick closed profiles of one sketch in the view",
+      "items": {
+        "type": "object"
+      },
+      "x-solidcraft-selection": {
+        "version": 1,
+        "accept": [
+          "profile"
+        ]
+      }
+    },
+    "boundary_offset": {
+      "type": "number",
+      "default": 0,
+      "title": "Boundary offset",
+      "description": "Grows (positive) or shrinks (negative) the machining boundary",
+      "x-solidcraft-unit-from": "units"
     }
   }
 }

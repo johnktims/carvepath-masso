@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 use std::collections::{HashMap, HashSet};
 
+pub mod boundary;
 pub mod clearing;
 pub mod estimate;
 pub mod image;
@@ -28,7 +29,9 @@ pub mod library;
 pub mod ops;
 pub mod relief;
 pub mod setup;
+pub mod sides;
 pub mod store;
+pub mod wrap_preview;
 
 pub type P2 = [f64; 2];
 
@@ -725,6 +728,22 @@ pub fn vcarve(sketch: &Sketch, params: &Params) -> Result<Toolpath, Error> {
 
 /// V-carve the given regions.
 pub fn vcarve_regions(regions: &[Region], params: &Params) -> Result<Toolpath, Error> {
+    vcarve_regions_with(regions, params, Exactness::default())
+}
+
+/// Refinements a V-carve can take where its shape must match another part's (an inlay's pocket
+/// and plug). Off for ordinary V-carves, whose output stays as it was.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Exactness {
+    /// Check the floor's edge bands for the end mill's reach every step along them, not only at
+    /// their corners: a long straight side can leave the end mill's reach in its middle, and
+    /// skipping it there leaves a ridge of the full band width on the floor.
+    pub(crate) dense_floor_bands: bool,
+    /// Carry the centre line on into the region's sharp corners, at the surface.
+    pub(crate) sharp_corners: bool,
+}
+
+pub(crate) fn vcarve_regions_with(regions: &[Region], params: &Params, exact: Exactness) -> Result<Toolpath, Error> {
     validate(params)?;
     let tan_half = (params.bit_angle_deg.to_radians() / 2.0).tan();
     let mut stats = Stats::default();
@@ -776,7 +795,17 @@ pub fn vcarve_regions(regions: &[Region], params: &Params) -> Result<Toolpath, E
                             break;
                         }
                         for l in &band {
-                            let mut ring: Vec<P2> = l.clone();
+                            // Checked every step along the ring, not just at its corners: a long
+                            // straight side can pass the end mill's reach in its middle only.
+                            let mut ring: Vec<P2> = Vec::new();
+                            for i in 0..l.len() {
+                                let (a, b) = (l[i], l[(i + 1) % l.len()]);
+                                let n = if exact.dense_floor_bands { (dist(a, b) / params.step).ceil().max(1.0) as usize } else { 1 };
+                                ring.extend((0..n).map(|j| {
+                                    let t = j as f64 / n as f64;
+                                    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+                                }));
+                            }
                             ring.push(l[0]);
                             let mut run: Vec<[f64; 3]> = Vec::new();
                             for q in ring {
@@ -800,8 +829,25 @@ pub fn vcarve_regions(regions: &[Region], params: &Params) -> Result<Toolpath, E
         }
         // Centreline points inside the pocketed area are redundant: trim them.
         let trimmed = |n: usize| pocketed && axis.radius[n] >= w + r - 1e-9;
+        // A sharp corner's centre line ends a little short of the corner (its last point is the
+        // circle through the corner's nearest samples): carry it on to the corner itself, at the
+        // surface, so the bit cuts the corner sharp.
+        let corners = if exact.sharp_corners { sharp_corners(region) } else { Vec::new() };
+        let corner_for = |n: usize| -> Option<P2> {
+            if axis.adj[n].len() != 1 {
+                return None;
+            }
+            corners
+                .iter()
+                .copied()
+                .filter(|c| dist(*c, axis.pos[n]) <= 3.0 * params.step)
+                .min_by(|a, b| dist(*a, axis.pos[n]).total_cmp(&dist(*b, axis.pos[n])))
+        };
         for ch in chains(&axis) {
             let mut run: Vec<[f64; 3]> = Vec::new();
+            if let Some(c) = corner_for(ch[0]) {
+                run.push([c[0], c[1], 0.0]);
+            }
             let flush = |run: &mut Vec<[f64; 3]>, passes: &mut Vec<Vec<[f64; 3]>>| {
                 let pts = simplify(run, params.simplify_tol);
                 if pts.len() >= 2 {
@@ -822,6 +868,9 @@ pub fn vcarve_regions(regions: &[Region], params: &Params) -> Result<Toolpath, E
                 stats.deepest_mm = stats.deepest_mm.max(z);
                 run.push([axis.pos[n][0], axis.pos[n][1], -z]);
             }
+            if let Some(c) = ch.last().copied().and_then(corner_for).filter(|_| !run.is_empty()) {
+                run.push([c[0], c[1], 0.0]);
+            }
             flush(&mut run, &mut passes);
         }
         if pocketed {
@@ -837,6 +886,41 @@ pub fn vcarve_regions(regions: &[Region], params: &Params) -> Result<Toolpath, E
     stats.clearing_passes = clearing_passes.len();
     stats.clearing_length_mm = clearing_passes.iter().map(|p| p.windows(2).map(|w| dist([w[0][0], w[0][1]], [w[1][0], w[1][1]])).sum::<f64>()).sum();
     Ok(Toolpath { passes, clearing: clearing_passes, loops, stats })
+}
+
+/// The region's outline points where it turns sharply (inside angle under 170 degrees) with the
+/// region inside the turn: corners a V-bit's centre line runs into.
+fn sharp_corners(region: &Region) -> Vec<P2> {
+    let mut out = Vec::new();
+    for l in region.loops() {
+        let n = l.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let (a, b, c) = (l[(i + n - 1) % n], l[i], l[(i + 1) % n]);
+            let (la, lc) = (dist(a, b), dist(c, b));
+            if la < 1e-9 || lc < 1e-9 {
+                continue;
+            }
+            let e1 = [(a[0] - b[0]) / la, (a[1] - b[1]) / la];
+            let e2 = [(c[0] - b[0]) / lc, (c[1] - b[1]) / lc];
+            let cos = (e1[0] * e2[0] + e1[1] * e2[1]).clamp(-1.0, 1.0);
+            if cos.acos().to_degrees() >= 170.0 {
+                continue;
+            }
+            let u = [e1[0] + e2[0], e1[1] + e2[1]];
+            let lu = u[0].hypot(u[1]);
+            if lu < 1e-9 {
+                continue;
+            }
+            let probe = [b[0] + u[0] / lu * 1e-4, b[1] + u[1] / lu * 1e-4];
+            if region.contains(probe) {
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 /// Depth change between clearing layers.

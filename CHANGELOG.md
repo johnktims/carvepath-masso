@@ -4,6 +4,113 @@ Carvepath is released as two SolidCraft plugins, each from its own repository: *
 (`CAMCarve/Carvepath`) and **Export G-code** (`CAMCarve/carvepath-exporter`). Both are built
 from this repository and released together.
 
+## Unreleased
+
+- Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
+  body's underside (its carved face turned down in the design), read from below and worked out on
+  the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the
+  Job Setup's flip, from any datum and Z zero. Side 1 is the default, and existing toolpaths and
+  their G-code are unchanged.
+- Added: side 2 is refused before anything is saved or exported on a single-sided job or one
+  without a Job Setup, on a wrapped job, for an image relief, and for a body whose underside is
+  flat. A design with a side 2 3D toolpath tags its toolpath list, so earlier builds refuse it
+  rather than cutting the underside's model into the top.
+- Added: **Machining boundary** on 3D Roughing and 3D Finishing, for bodies and images: **Model**,
+  **Material** or **Sketch shapes** (closed profiles picked in the view, holes left uncut), with a
+  signed **Boundary offset**. Finishing splits straight or angled raster rows at the boundary,
+  covers each selected area's corners and curved edges, and retracts between separate areas.
+  Z-level roughing stays a model sample or two inside it. Raster roughing clips its rows and
+  checks its links. An empty boundary is refused.
+  Editing the boundary sketch marks the toolpath Changed: Redraw, and export follows it.
+- Fixed: a relief that fills its material no longer sends the tool outside the blank at full
+  depth. The default Model boundary now stops at the material when there is a Job Setup; before,
+  export only added a "goes outside the material" comment. Toolpaths made earlier read as Model
+  with no offset, and a model inside its material exports byte for byte as before.
+- Fixed: a Sketch machining boundary that extends beyond the material is clipped to the
+  material when Job Setup is present, including after a positive boundary offset.
+- Fixed: reordering a boundary sketch's profiles no longer silently changes the picked shapes
+  in a saved 3D toolpath. If an edited multi-profile sketch cannot be matched, export asks for
+  a fresh selection.
+
+- Added: **Machine Setup › Restore the cylinder along X** for an X-mounted design whose
+  diameter an older planar build dropped. A surviving `rotary_x` toolpath list is required;
+  choose Along X, enter the known diameter and tick the box. Until then the design remains
+  refused. The restore preserves its toolpaths and drawings in one undoable setup write and
+  sizes the sheet and redraws its seams from the restored diameter.
+- Changed: with a **MASSO wrap diameter** set, the sheet's size around the cylinder is one turn,
+  π × diameter. Job Setup shows it and ignores a typed value; the cylinder's length is the size
+  along its axis. Changing the diameter resizes the sheet and marks existing toolpaths **Changed:
+  Redraw**. Draw the material draws the one-turn sheet and its seam lines.
+- Changed: wrapped paths are bounded by the cylinder's length and by A −720° to 0°, no longer by
+  the typed sheet, so they may still run on past the seam. Designs saved earlier, whatever sheet
+  size they held, export the same motion.
+- Changed: a wrapped job's setup is saved with one turn as the sheet around the cylinder, the
+  typed size kept beside it. An older Export G-code bounds paths by the saved sheet, so on a design
+  saved by this release it writes the same program or refuses before writing, never a closed shape
+  that overlaps itself.
+- Added: Export refuses a wrapped Profile whose closed path spans more than one turn around the
+  cylinder, before writing any file, naming the toolpath and by how much it would cut over itself.
+  Open paths longer than one turn still export.
+- Changed: a wrapped Pocket's whole-cut refusal now names the toolpath and its cutter-sweep excess
+  in millimetres and degrees, before any file is written.
+- Added: one open-curve Quick Engrave toolpath can wrap around either MASSO cylinder axis
+  with a flat end mill, Fill: none and surface Z0. A stroke crosses the seam continuously;
+  separate strokes index at clearance. Closed or unsupported selections refuse export.
+- Added: **Machine Setup › Restore the cylinder along Y**. When an older Carvepath build
+  re-saves a Y-mounted rotary design's setup and drops its cylinder axis or diameter, the
+  design stays refused, as before. Machine Setup now offers to restore it: choose Along Y,
+  check the diameter and tick the box. Only a complete MASSO wrap along Y is accepted, and the
+  toolpaths are kept exactly as saved. The restored sheet follows the diameter and redraws its seams.
+
+### Inlay pairs on two blanks
+
+- Added: **Inlay › Part › Pair**, the new default. The pocket is cut in the job's material and the
+  mirrored plug from a second blank. Export G-code writes each blank's own files, whatever the
+  Files choice, each naming its blank, the plug blank's thickness, the fit and the tools, with one
+  **pair ID** for the pair. An older Export G-code plugin refuses a Pair and writes nothing.
+- Changed: the Inlay form takes **Glue gap** and **Surface clearance** (as Vectric's Inlay form
+  does) instead of Start depth and Plug depth, with readouts of the plug's seat and cut depth.
+  Older designs and scripts read as before: glue gap = pocket depth − start depth, surface clearance
+  = plug depth, the same cut.
+- Added: Inlay **Clearing tool**, a Tool Database end mill: its tool number goes in the G-code's
+  `T.. M6`, with its feeds, instead of a pause to load it by hand.
+- Fixed: the plug's clearing plunged to the start depth and took its first cut over 3 mm deep. It
+  now ramps in from the blank's top in layers of the stepdown. **Plug files gain passes and take
+  longer** (3.8 mm deep with a 0.75 mm stepdown: 6 layers instead of 2).
+- Fixed: a Pair's pocket and plug are cut exactly enough to fit. A band of floor passes could be
+  skipped, leaving a ridge higher than the floor ridge (0.18 mm with a 0.1 mm floor ridge on a 0.2
+  mm glue gap), and the bit stopped short of some sharp corners. **Pocket files change too**: they
+  gain those passes, and keep every cut they had. Older standalone female and one-blank pocket
+  paths retain their old output; plain V-carves are unchanged.
+- Added: inlay settings that can't fit are refused before any file is written: a glue gap of 0 or
+  as deep as the pocket, a floor ridge as high as the glue gap, a Tool Database V-bit too short for
+  the depth, a flat-tipped V-bit, a clearing tool that isn't an end mill, an inlay that cuts through
+  the job's material, and a Female and a Male toolpath on the same shapes that no longer fit each
+  other.
+- Changed: a narrow inlay margin's warning goes in the plug blank's files, not only the first file.
+- Fixed: inlay export refuses any pocket or plug cutter sweep outside the declared stock, a known
+  V-bit or clearing end mill cutting length shorter than an emitted cut, and MASSO inlay cutters
+  numbered outside its T1–T100 spindle range. These refusals occur before writing any file.
+  A standalone Female or Male keeps its saved output when only the unexported role is beyond a
+  cutter's reach; Pair and Both check both roles.
+
+- Added: a MASSO wrapped design may hold any number of Profiles and Pockets. Export G-code
+  writes them a file per toolpath, a file per tool or as one job, numbered in cutting order and
+  filtered by **Toolpaths**, as it does for a flat job. Between toolpaths with the same tool the
+  program retracts to clearance and indexes there with the spindle running. Between tools it
+  retracts, stops the spindle, leaves inverse time (`G94`) and pauses with an on-screen
+  cutter and Z touch-off cue, then lifts before restarting the spindle. A spindle-start
+  Pause displays an on-screen cue and lifts again
+  before indexing, as Z may be unknown after the operator resumes.
+- Fixed: wrapped tool changes and per-tool files use the physical cutter's saved T number, or
+  the label and shape for a cutter without one. A reused T number with conflicting shape, or
+  duplicate labels for different cutters, refuses the whole design before any file, including
+  when Toolpaths selects only one. Real same-cutter runs continue without a change stop.
+- Changed: a wrapped design with any toolpath other than a Profile or Pocket is refused before
+  any file, except for one supported open-curve Quick Engrave on its own. Mixing Quick Engrave
+  with another toolpath also refuses the whole design. Existing single-Profile, single-Pocket
+  and flat programs are unchanged byte for byte.
+
 ## 0.5.0: Tool dropdowns by name, buttons without an empty dialog
 
 Carvepath now needs **SolidCraft 0.62.0** or newer (it needed 0.59.0); older releases refuse to

@@ -1,0 +1,8 @@
+rough-z-level-mm 87718 ac29c9e0e01363a2
+rough-z-level-inch 83975 36fac2301bf1f4de
+finish-x-mm 128587 b8b06496c587a62c
+finish-x-inch 121959 b85cfd22a2193ba0
+finish-y-mm 148388 0a76f40f6724ae5f
+finish-y-inch 140756 33e895ecb1d2b2fd
+finish-xy-mm 276604 f236bd540fa05cfc
+finish-xy-inch 262337 8f61c0761dc35c51

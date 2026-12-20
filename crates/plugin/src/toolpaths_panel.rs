@@ -42,8 +42,7 @@ fn time_of(job: &carvepath_engine::job::Job, def: &carvepath_engine::job::Toolpa
 /// exporter does: sketch toolpaths first, then images and bodies (the slow ones). Each time is
 /// kept as soon as it is known; a toolpath that can't be rebuilt is left without one.
 fn fill_missing_times() -> Result<(), PluginError> {
-    let job = crate::read_job()?;
-    let st = crate::read_setup()?;
+    let (job, st) = crate::read_job_setup()?;
     let mut times: Vec<(String, f64)> = stored(TIMES_KEY).unwrap_or_default();
     let mut missing: Vec<&carvepath_engine::job::ToolpathDef> = job.toolpaths.iter().filter(|t| time_of(&job, t, &st, &times).is_none()).collect();
     if missing.is_empty() {
@@ -77,8 +76,7 @@ fn set_selected(name: &str) -> Result<(), PluginError> {
 /// Redraw the panel from the design's toolpaths (depths in the Job Setup's units). The picked
 /// toolpath is marked » (see `panel::next_rev`).
 pub fn refresh() -> Result<(), PluginError> {
-    let job = crate::read_job()?;
-    let st = crate::read_setup()?;
+    let (job, st) = crate::read_job_setup()?;
     let u = st.job.map_or(setup::JobUnits::Mm, |j| j.units);
     let sel = selected().filter(|s| job.toolpaths.iter().any(|t| &t.name == s));
     let times: Vec<(String, f64)> = stored(TIMES_KEY).unwrap_or_default();
@@ -188,8 +186,7 @@ pub fn open() -> Result<Value, PluginError> {
     // Toolpaths made before times were kept: worked out now, then shown.
     fill_missing_times()?;
     refresh()?;
-    let job = crate::read_job()?;
-    let st = crate::read_setup()?;
+    let (job, st) = crate::read_job_setup()?;
     let times: Vec<(String, f64)> = stored(TIMES_KEY).unwrap_or_default();
     // As the panel shows them, for scripts.
     let mut seen = std::collections::HashMap::new();
@@ -222,7 +219,7 @@ pub fn action(entry: &str) -> Result<Value, PluginError> {
     if crate::in_preview() {
         return Ok(json!({ "note": "acts on the toolpath picked in the Toolpaths panel" }));
     }
-    let mut job = crate::read_job()?;
+    let (mut job, st) = crate::read_job_setup()?;
     let Some(name) = selected().filter(|s| job.toolpaths.iter().any(|t| &t.name == s)) else {
         return Err(crate::bad("toolpath", "pick a toolpath in the Toolpaths list first"));
     };
@@ -249,7 +246,7 @@ pub fn action(entry: &str) -> Result<Value, PluginError> {
         }
         other => return Err(PluginError::Unsupported(format!("unknown entry {other}"))),
     };
-    crate::write_job(&job)?;
+    crate::write_job(&job, &st)?;
     refresh()?;
     ui::show_panel(PANEL, true)?;
     Ok(json!({ "note": note }))
@@ -291,6 +288,7 @@ fn redraw_named(job: &carvepath_engine::job::Job, name: &str) -> Result<Value, P
     };
     // In the job's units now, as Edit reopens it.
     let mut params = params.clone();
+    refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
     params["preview"] = json!(true);
@@ -308,10 +306,16 @@ pub fn redraw_changed() -> Result<Value, PluginError> {
     if crate::in_preview() {
         return Ok(json!({ "note": "redraws the toolpaths whose design changed" }));
     }
-    let job = crate::read_job()?;
-    let st = crate::read_setup()?;
+    let (job, st) = crate::read_job_setup()?;
     let mut seen = std::collections::HashMap::new();
-    let changed: Vec<String> = job.toolpaths.iter().filter(|t| status(&job, t, &st, &mut seen) == CHANGED).map(|t| t.name.clone()).collect();
+    // A radius grid lives in an external folder. Its saved snapshot cannot tell whether that
+    // file changed, so this explicit button re-reads it even when the setup is unchanged.
+    let changed: Vec<String> = job
+        .toolpaths
+        .iter()
+        .filter(|t| matches!(t.kind, carvepath_engine::job::Kind::RotaryRelief(_)) || status(&job, t, &st, &mut seen) == CHANGED)
+        .map(|t| t.name.clone())
+        .collect();
     let (mut redrawn, mut failed, mut left) = (Vec::new(), Vec::new(), Vec::new());
     for name in changed {
         if crate::host_calls() > REDRAW_CALLS {
@@ -363,9 +367,31 @@ pub fn edit(p: &Value) -> Result<Value, PluginError> {
     // Reopened in the job's units now: a form filled in inches reopens in mm after the Job Setup
     // changed to mm, the same cut in either.
     let mut params = params.clone();
+    refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
     forms::open(entry, &params.to_string())?;
     refresh()?;
     Ok(json!({ "editing": name, "entry": entry }))
+}
+
+/// Update stored form picks to the selected shapes' current profile indices before Edit or
+/// Redraw. A reorder changes indices, while the sketch's curve IDs still identify the shapes.
+fn refresh_boundary_selection(t: &carvepath_engine::job::ToolpathDef, params: &mut Value) -> Result<(), PluginError> {
+    let Some(boundary) = t.kind.boundary().filter(|b| b.kind == carvepath_engine::relief::BoundaryKind::Sketch && !b.profile_curves.is_empty())
+    else {
+        return Ok(());
+    };
+    let inspected = crate::run("sketch.inspect", json!({ "sketch": boundary.sketch }))?;
+    carvepath_engine::job::check_boundary_sketch(boundary, &inspected).map_err(|e| crate::bad("boundary_profiles", e.0))?;
+    let sketch = carvepath_engine::parse_sketch(&inspected.to_string()).map_err(|e| crate::bad("boundary_profiles", e.0))?;
+    let indices = carvepath_engine::job::resolve_boundary_profiles(&sketch, &boundary.profiles, &boundary.profile_curves)
+        .map_err(|e| crate::bad("boundary_profiles", e.0))?;
+    let Some(picks) = params["boundary_profiles"].as_array_mut().filter(|p| p.len() == indices.len()) else {
+        return Err(crate::bad("boundary_profiles", "the saved selection is incomplete: pick its closed shapes again"));
+    };
+    for (pick, index) in picks.iter_mut().zip(indices) {
+        pick["index"] = json!(index);
+    }
+    Ok(())
 }

@@ -16,3 +16,8 @@ strip = true
 # Remove once fixed upstream.
 [profile.dev.package.cavalier_contours]
 debug-assertions = false
+
+# The inlay fit tests cut both blanks on fine height maps: optimised, they take seconds, not
+# minutes. Only the engine's own code is built this way under `cargo test`.
+[profile.test.package.carvepath-engine]
+opt-level = 2
