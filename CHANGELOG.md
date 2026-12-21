@@ -6,6 +6,13 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: **Start depth** on Profile, Pocket, Drilling, V-carve and Quick Engrave begins the
+  toolpath below the material's top, in the floor of a recess: its depth counts from there (start
+  5, depth 3: down to Z-8), with no passes spent in air. Rapids stay above the top; each pass is
+  fed straight down into from the plunge gap. Bed and tool-reach warnings, the Toolpaths panel's
+  depth and the file's comments count it. A wrapped job refuses it, and an earlier exporter
+  refuses a design that has one rather than cutting it from the top. 0, the default, and every
+  design without one export byte for byte as before.
 - Added: a V-carve deeper than its V-bit's pass depth is cut in passes. Each earlier pass follows
   the final path lifted to the next level (pass depth, twice it, and so on), only where that
   level reaches new material, so no move cuts more than the pass depth of new depth. The last

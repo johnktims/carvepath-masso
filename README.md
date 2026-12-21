@@ -207,6 +207,30 @@ Every toolpath form is laid out the same way:
 5. **Customizable Tool Settings**: the tool's sizes, speeds and feeds, filled from the library;
    change one to override it for this toolpath. Click the heading to fold it away.
 
+### Start depth (Profile, Pocket, Drilling, V-carve and Quick Engrave)
+
+**Start depth** begins the toolpath below the material's top, in the floor of a recess an earlier
+toolpath cut: lettering in the floor of a pocket, a cut-out inside it, a counterbore's hole. Its
+depth counts from there, as in VCarve: start depth 5 and depth 3 cut down to Z-8, and its first
+pass is the first below the start depth. 0, the default, is the top.
+
+- Rapids stay at the clearance and the plunge gap, above the material's top. Over the first point
+  of each pass the tool feeds straight down, at plunge feed, to the start depth and on into the
+  cut (a ramp then ramps from the start depth). It never travels sideways below the top, so a
+  recess narrower than the tool's way in, or not cut at all, is cut at plunge feed, never
+  rapided into.
+- Drilling's pecks lift 1 mm above the start depth, straight up the hole, as they lift 1 mm above
+  the top without one.
+- The depth checks count the start depth: a cut past the material's bottom, or deeper than the tool
+  reaches, is warned about with its true depth, and the Toolpaths panel and the G-code file's
+  comments give the deepest point.
+- Taking the start depth from a sketch's plane isn't done: a sketch on a plane 5 mm down is cut
+  as one on the top until its toolpath is given start depth 5.
+- A wrapped (rotary) job refuses a start depth.
+- A design with a start depth is saved so that an earlier Export G-code refuses it ("rotary
+  toolpaths require a wrap diameter in Machine Setup") instead of cutting it from the top. Designs
+  without one are saved, and export, as before.
+
 ### Machining boundary (3D Roughing and 3D Finishing)
 
 **Machining boundary** sets where a 3D toolpath's tool centre may go:

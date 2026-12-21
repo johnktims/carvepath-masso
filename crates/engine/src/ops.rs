@@ -313,6 +313,29 @@ impl Operation {
     }
 }
 
+/// Begin `ops` `start` mm below the material's top (a toolpath's start depth): every move goes
+/// down by `start`, so the passes and their depths count from there, except a pass's opening
+/// rapid, which stays where it was, above the top. The G-code writer reaches each pass from
+/// clearance over its first point and feeds (never rapids) below the top, so the tool enters
+/// at plunge feed straight down over a point of the toolpath itself, and travels only at
+/// clearance. Drilling's peck retracts, straight up and down the hole it is drilling, come to
+/// the same height above the start depth as they did above the top. Wherever the material
+/// above the start depth is still there, it is cut at plunge feed.
+pub fn lower(ops: &mut [Operation], start: f64) {
+    if start == 0.0 {
+        return;
+    }
+    for o in ops {
+        for p in &mut o.passes {
+            for (i, m) in p.moves.iter_mut().enumerate() {
+                if !(i == 0 && m.rapid) {
+                    m.to[2] -= start;
+                }
+            }
+        }
+    }
+}
+
 /// Equal pass depths (each ≤ pass_depth) from the top down to `depth`.
 pub fn pass_depths(depth: f64, pass_depth: f64) -> Vec<f64> {
     let n = (depth / pass_depth - 1e-9).ceil().max(1.0) as usize;

@@ -354,6 +354,7 @@ mod tests {
                 curves: vec![],
                 drawn: Some(false),
                 form: None,
+                start_depth: 0.0,
                 kind: crate::job::Kind::RotaryRelief(p),
             }],
             ..Default::default()

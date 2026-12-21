@@ -13,7 +13,7 @@ use carvepath_engine::relief;
 use carvepath_engine::{parse_sketch, setup};
 use craft::plugin::commands;
 use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
-use form::{Source, Toolpath, flag, text, word};
+use form::{Source, Toolpath, flag, num, text, word};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
@@ -655,7 +655,18 @@ fn new_def(job: &Job, kind: Kind, p: &Value, sketch: String, profiles: Vec<usize
     // The form, named as saved, so reopening it replaces this toolpath.
     let mut form = form.clone();
     form["params"]["name"] = json!(name);
-    ToolpathDef { name, sketch, profiles, follow: None, picked_from: None, curves, drawn: Some(flag(p, "preview", true)), form: Some(form), kind }
+    ToolpathDef {
+        name,
+        sketch,
+        profiles,
+        follow: None,
+        picked_from: None,
+        curves,
+        drawn: Some(flag(p, "preview", true)),
+        form: Some(form),
+        start_depth: 0.0,
+        kind,
+    }
 }
 
 /// Save `def` in the design's list together with `values` (images or models it keeps, the setup)
@@ -1005,6 +1016,13 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
     let mut def = new_def(&job, kind, p, sketch.name.clone(), profiles, curves, form);
     // Every profile of a text or of the sketch: the toolpath follows its edits from now on.
     def.keep_picks(&sketch).map_err(|e| bad("profiles", e.to_string()))?;
+    // Where the cut begins, below the top (the floor of a recess), for the kinds that can.
+    if def.kind.takes_start_depth() {
+        def.start_depth = num(p, "start_depth", 0.0)?;
+        if def.start_depth != 0.0 && st.machine.is_some_and(|m| m.wrap_diameter.is_some()) {
+            return Err(bad("start_depth", "a wrapped (rotary) job cuts from the cylinder's surface: set the start depth to 0"));
+        }
+    }
     // Compute now: it checks the settings against the geometry before saving.
     let ops = compute(&def, &sketch).map_err(|e| bad("settings", e.to_string()))?;
     let name = def.name.clone();
@@ -1990,6 +2008,7 @@ mod tests {
                 curves: vec![],
                 drawn: Some(false),
                 form: None,
+                start_depth: 0.0,
                 kind: Kind::Profile(Default::default()),
             });
         }
@@ -2069,6 +2088,7 @@ mod tests {
                 curves: vec![],
                 drawn: Some(false),
                 form: None,
+                start_depth: 0.0,
                 kind: Kind::Profile(Default::default()),
             });
         }

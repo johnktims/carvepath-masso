@@ -354,6 +354,7 @@ fn def_for(kind: carvepath_engine::job::Kind) -> carvepath_engine::job::Toolpath
         curves: vec![],
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind,
     }
 }

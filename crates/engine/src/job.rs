@@ -154,6 +154,10 @@ impl Kind {
             _ => None,
         }
     }
+    /// Whether this kind of toolpath can begin below the material's top (`ToolpathDef::start_depth`).
+    pub fn takes_start_depth(&self) -> bool {
+        matches!(self, Kind::Vcarve { .. } | Kind::Profile(_) | Kind::Pocket(_) | Kind::Drill(_) | Kind::QuickEngrave(_))
+    }
     /// The tool types this kind of toolpath can cut with.
     pub fn accepts(&self) -> &'static [ToolKind] {
         use ToolKind::*;
@@ -321,8 +325,17 @@ pub struct ToolpathDef {
     /// Absent for toolpaths made before this was kept, and for ones made by scripts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form: Option<serde_json::Value>,
+    /// How far below the material's top the cut begins, mm: the floor of a recess an earlier
+    /// toolpath cut. The kind's depth counts from here. 0 (and absent in a saved design): the
+    /// top. Profile, Pocket, Drilling, V-carve and Quick Engrave only (see [`Kind::takes_start_depth`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub start_depth: f64,
     #[serde(flatten)]
     pub kind: Kind,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 /// What a pick of every profile of a sketch, or of one text, follows as the sketch changes.
@@ -460,6 +473,30 @@ impl ToolpathDef {
         !self.profiles.is_empty() && self.follow.is_none() && self.picked_from.is_none()
     }
 
+    /// The deepest the toolpath is set to cut below the material's top, mm: its start depth and
+    /// its depth (see [`Kind::depth`]).
+    pub fn deepest(&self) -> Option<f64> {
+        self.kind.depth().map(|d| self.start_depth + d)
+    }
+    /// Refuse a start depth this toolpath can't have: negative, not a number, or on a kind
+    /// that always begins at the top.
+    pub fn check_start_depth(&self) -> Result<(), Error> {
+        let s = self.start_depth;
+        if s == 0.0 {
+            return Ok(());
+        }
+        if !(s.is_finite() && s > 0.0) {
+            return err(format!("{}: the start depth must be 0 or more", self.name));
+        }
+        if !self.kind.takes_start_depth() {
+            return err(format!(
+                "{}: a {} can't have a start depth; only Profile, Pocket, Drilling, V-carve and Quick Engrave can",
+                self.name,
+                self.kind.label()
+            ));
+        }
+        Ok(())
+    }
     /// The sketch as this toolpath sees it: only the picked profiles and curves (with each
     /// profile's holes), or the whole sketch when nothing was picked.
     pub fn picked(&self, sketch: &Sketch) -> Result<Sketch, Error> {
@@ -552,8 +589,27 @@ pub fn rotary_tag(axis: crate::setup::WrapAxis) -> &'static str {
     }
 }
 
+/// The key a toolpath list with a start depth below the top is saved under, around any other
+/// tag. A build without start depths would otherwise cut those toolpaths from the top: it reads
+/// the key as an unknown rotary tag and refuses the design.
+pub const START_DEPTH_TAG: &str = "start_depth";
+
+/// The list inside a saved `toolpaths` value, without its start depth tag; None when untagged.
+pub fn start_depth_tagged(toolpaths: &serde_json::Value) -> Option<&serde_json::Value> {
+    toolpaths.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(START_DEPTH_TAG))
+}
+
 impl Job {
     pub fn metadata_value(&self, setup: &crate::setup::Setup) -> serde_json::Value {
+        let mut value = self.tagged_value(setup);
+        if self.toolpaths.iter().any(|t| t.start_depth != 0.0) {
+            let paths = value["toolpaths"].take();
+            value["toolpaths"] = serde_json::json!({ START_DEPTH_TAG: paths });
+        }
+        value
+    }
+
+    fn tagged_value(&self, setup: &crate::setup::Setup) -> serde_json::Value {
         let mut value = serde_json::json!(self);
         value["version"] = 1.into();
         if let Some(paths) = value["toolpaths"].as_array_mut() {
@@ -608,6 +664,9 @@ impl Job {
         let setup = crate::setup::stored(metadata)?;
         let Some(raw) = stored(metadata).filter(|v| !v.is_null()) else { return Ok((Self::default(), setup)) };
         let mut value = raw.clone();
+        if let Some(paths) = start_depth_tagged(&value["toolpaths"]) {
+            value["toolpaths"] = paths.clone();
+        }
         if value["toolpaths"].is_object() {
             // `setup::stored` has already matched the tag to Machine Setup's cylinder axis,
             // or an underside tag to a planar job.
@@ -734,6 +793,14 @@ impl Job {
 
 /// Compute one toolpath's operations from its sketch (sketch-plane mm).
 pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Error> {
+    def.check_start_depth()?;
+    let mut ops = compute_from_top(def, sketch)?;
+    ops::lower(&mut ops, def.start_depth);
+    Ok(ops)
+}
+
+/// [`compute`] as if the toolpath began at the material's top.
+fn compute_from_top(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Error> {
     // Only what was picked, for every kind of toolpath.
     let indices = def.profile_indices(sketch)?;
     let picked = def.picked(sketch)?;

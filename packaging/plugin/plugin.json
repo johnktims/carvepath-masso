@@ -602,6 +602,10 @@
             "tool": {
               "$ref": "#/$defs/tool"
             },
+            "start_depth": {
+              "$ref": "#/$defs/start_depth",
+              "x-solidcraft-section": "V-carve"
+            },
             "max_depth": {
               "type": "number",
               "default": 3,
@@ -699,6 +703,9 @@
             },
             "tool": {
               "$ref": "#/$defs/tool"
+            },
+            "start_depth": {
+              "$ref": "#/$defs/start_depth"
             },
             "depth": {
               "$ref": "#/$defs/depth"
@@ -875,6 +882,10 @@
             "tool": {
               "$ref": "#/$defs/tool"
             },
+            "start_depth": {
+              "$ref": "#/$defs/start_depth",
+              "x-solidcraft-section": "Pocket"
+            },
             "depth": {
               "$ref": "#/$defs/depth",
               "default": 3,
@@ -976,6 +987,10 @@
             },
             "tool": {
               "$ref": "#/$defs/tool"
+            },
+            "start_depth": {
+              "$ref": "#/$defs/start_depth",
+              "x-solidcraft-section": "Drilling"
             },
             "depth": {
               "$ref": "#/$defs/depth",
@@ -1370,6 +1385,10 @@
             },
             "tool": {
               "$ref": "#/$defs/tool"
+            },
+            "start_depth": {
+              "$ref": "#/$defs/start_depth",
+              "x-solidcraft-section": "Engraving"
             },
             "depth": {
               "$ref": "#/$defs/depth",
@@ -3357,6 +3376,14 @@
       "title": "Boundary offset",
       "description": "Grows (positive) or shrinks (negative) the machining boundary",
       "x-solidcraft-unit-from": "units"
+    },
+    "start_depth": {
+      "type": "number",
+      "default": 0,
+      "description": "Depth below the material's top where the cut begins (the floor of a recess). The cut depth counts from here",
+      "x-solidcraft-unit-from": "units",
+      "title": "Start depth",
+      "x-solidcraft-section": "Profile"
     }
   }
 }
