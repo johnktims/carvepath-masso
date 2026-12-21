@@ -430,6 +430,24 @@ impl ToolpathDef {
             .collect()
     }
 
+    /// The profiles of `sketch` this toolpath cuts now, sorted (every one when it takes the
+    /// whole sketch), or None when its picks can't be resolved there.
+    pub fn shapes(&self, sketch: &Sketch) -> Option<Vec<usize>> {
+        let mut v = self.profile_indices(sketch).ok()?;
+        if v.is_empty() {
+            v = sketch.profiles.iter().map(|p| p.index).collect();
+        }
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+
+    /// Profile picks saved by an earlier build as bare indices, with no record of the shapes
+    /// they meant.
+    pub fn legacy_picks(&self) -> bool {
+        !self.profiles.is_empty() && self.follow.is_none() && self.picked_from.is_none()
+    }
+
     /// The sketch as this toolpath sees it: only the picked profiles and curves (with each
     /// profile's holes), or the whole sketch when nothing was picked.
     pub fn picked(&self, sketch: &Sketch) -> Result<Sketch, Error> {
@@ -857,16 +875,29 @@ pub fn inlay_notes(def: &ToolpathDef, ops: &[Operation]) -> Option<InlayNotes> {
 /// each other: a plug is cut for one pocket depth and V-bit angle, so a pocket edited on its own
 /// leaves the plug stale (it seats higher or lower than its glue gap). A two-blank pair is one
 /// toolpath and can't go stale. Checked over the whole job, so either part's export is refused.
-pub fn inlay_pairs_match(toolpaths: &[ToolpathDef]) -> Result<(), Error> {
+///
+/// `shapes` gives the profiles each part cuts now (see [`ToolpathDef::shapes`]), so picks kept in
+/// different forms (a followed text, and the indices of an earlier build) that cut the same shapes
+/// are compared as the same; where that can't be told (None), parts in one sketch are assumed to.
+pub fn inlay_pairs_match(toolpaths: &[ToolpathDef], mut shapes: impl FnMut(&ToolpathDef) -> Option<Vec<usize>>) -> Result<(), Error> {
     let part = |d: &ToolpathDef, want: InlayPart| match &d.kind {
         Kind::Inlay { inlay, params, part, .. } if *part == want => Some((inlay.pocket_depth, params.bit_angle_deg)),
         _ => None,
     };
+    let mut cut: HashMap<String, Option<Vec<usize>>> = HashMap::new();
+    let mut cut_by = |d: &ToolpathDef| cut.entry(d.name.clone()).or_insert_with(|| shapes(d)).clone();
     for f in toolpaths {
         let Some((fd, fa)) = part(f, InlayPart::Female) else { continue };
-        for m in toolpaths.iter().filter(|m| m.sketch == f.sketch && m.profiles == f.profiles && m.follow == f.follow && m.curves == f.curves) {
+        for m in toolpaths.iter().filter(|m| m.sketch == f.sketch && m.curves == f.curves) {
             let Some((md, ma)) = part(m, InlayPart::Male) else { continue };
-            if (fd - md).abs() > 1e-6 || (fa - ma).abs() > 1e-6 {
+            // Picks kept alike cut alike; only picks kept differently need the sketch.
+            let alike = m.profiles == f.profiles && m.follow == f.follow && m.picked_from == f.picked_from;
+            let same = alike
+                || match (cut_by(f), cut_by(m)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+            if same && ((fd - md).abs() > 1e-6 || (fa - ma).abs() > 1e-6) {
                 return err(format!(
                     "{} (pocket) and {} (plug) cut the same shapes but no longer fit: the pocket is {} deep with a {} deg V-bit, \
                      the plug was made for {} with a {} deg V-bit. Give them the same pocket depth and V-bit, or make one \
@@ -1347,6 +1378,32 @@ pub fn sources_fingerprint(
     };
     let st = serde_json::json!({ "job": setup.job, "machine": setup.machine });
     Ok(fnv_hex(&format!("{source}|{st}")))
+}
+
+/// Refuses a toolpath whose profiles were picked by an earlier build (bare indices) once what it
+/// was made from has changed: an edited sketch may number its shapes differently (a text edited
+/// to more letters keeps the first indices, other letters), so the picks no longer say what to
+/// cut. Unchanged, it cuts as it always did. A toolpath made before fingerprints were kept can't
+/// be told and is left as it is. `seen` and `run` as for [`sources_fingerprint`].
+pub fn check_legacy_picks(
+    job: &Job,
+    def: &ToolpathDef,
+    setup: &crate::setup::Setup,
+    seen: &mut HashMap<String, String>,
+    run: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, Error>,
+) -> Result<(), Error> {
+    if !def.legacy_picks() || def.kind.relief().is_some() || def.kind.image().is_some() {
+        return Ok(());
+    }
+    let Some(then) = job.sources.get(&def.name) else { return Ok(()) };
+    if &sources_fingerprint(def, setup, seen, run)? != then {
+        return err(format!(
+            "{}: its shapes were picked by an earlier Carvepath, and sketch '{}' or the setup has changed since, so which shapes \
+             the picks mean now is unclear: edit the toolpath and pick them again",
+            def.name, def.sketch
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a failed read says the sketch or body isn't in the design.

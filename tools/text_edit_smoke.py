@@ -12,11 +12,15 @@ SHED and IT in turn, it checks from the exported files themselves:
   0.05 mm, and the file is that fresh toolpath's but for the title lines;
 * exporting without Redraw gives the same program as after it;
 * the redrawn design saved and reopened exports the same bytes;
-* a V-carve of only S and H is refused on Redraw and export, naming it, and no file is written.
+* a V-carve of only S and H is refused on Redraw and export, naming it, and no file is written;
+  Edit still reaches its form (stale picks cleared), so they can be picked again.
 
 With --old-dist DIR (the packages built from main before this change), also checks that a design
 saved by main exports the same bytes with both builds, and that the older exporter refuses a
-design saved in the new form (every letter, or some of them) without writing a file.
+design saved in the new form (every letter, or some of them) without writing a file. Signs saved
+by main and then edited (every letter, or S and H) are refused by name on export and on Redraw
+with no file written, and Edit reopens them to pick again. An inlay pocket replaced by this build
+next to a plug saved by main is still checked against that plug.
 """
 import argparse
 import json
@@ -225,6 +229,19 @@ for words in WORDS:
     assert program(f"partial-{words}.zip") is None
     print(f"partial  {words:9} refused: {redraw['failed'][0]['error'][:160]}")
 
+# Edit still opens a refused toolpath's form, its stale picks cleared; picked again, it exports.
+# (The CLI has no app to show a form in, so reaching the form is as far as a script can see.)
+def edit_reaches_the_form(src, name):
+    out = failed(new.run(edit("WORKSHOP") + [("carvepath.toolpaths", {}), ("carvepath.toolpath-edit", dict(row=name))], src=src))
+    assert "interactive_required" in out and "requires the app form" in out and "pick them again" not in out, out[-600:]
+    return [l for l in out.splitlines() if l.startswith("error")][0]
+
+
+opened = edit_reaches_the_form("partial.sc", "S and H")
+ok(new.run(edit("WORKSHOP") + [make("vcarve", "S and H", P(2)), export("partial-repicked.zip")], src="partial.sc"))
+assert program("partial-repicked.zip")
+print("partial  Edit gets past the refusal to the form:", opened[-90:])
+
 if args.old_dist:
     old = Profile("old", args.old_dist)
     for kind in KINDS:
@@ -243,11 +260,34 @@ if args.old_dist:
     ok(new.run([export("main-partial-new.zip")], src="main-partial.sc"))
     assert design(program("main-partial.zip")) == design(program("main-partial-new.zip"))
     assert design(program("partial-SHOP.zip")) == design(program("main-partial.zip"))
-    # Known limit: a partial pick saved by main has no record of its shapes, so once its sketch
-    # changes it exports as main does (more letters: the same indices; fewer: refused).
-    r = new.run(edit("WORKSHOP") + [export("main-partial-WORKSHOP.zip")], src="main-partial.sc")
-    made = program("main-partial-WORKSHOP.zip")
-    print("main-saved S and H edited to WORKSHOP:", f"cuts X {cut_x(made)[0]:.1f} to {cut_x(made)[1]:.1f}, as main does" if made else "refused")
+    # Signs saved by main and then edited: their bare indices no longer say which letters to cut,
+    # so export and Redraw refuse them by name and write nothing; Edit reopens them.
+    for src, name in (("main-vcarve.sc", "Letters"), ("main-partial.sc", "S and H")):
+        for words in WORDS:
+            stem = f"legacy-{name.replace(' ', '')}-{words}"
+            out = failed(new.run(edit(words) + [export(f"{stem}.zip")], src=src))
+            assert name in out and "pick them again" in out, out[-600:]
+            assert program(f"{stem}.zip") is None
+            redraw = ok(new.run(edit(words) + [("carvepath.toolpaths", {}), ("carvepath.toolpath-redraw-changed", {})], src=src))[-1]
+            assert not redraw["redrawn"] and [f["toolpath"] for f in redraw["failed"]] == [name], redraw
+            out = failed(new.run(edit(words) + [("carvepath.toolpaths", {}), ("carvepath.toolpath-redraw-changed", {}),
+                                                export(f"{stem}-redrawn.zip")], src=src))
+            assert name in out and program(f"{stem}-redrawn.zip") is None, out[-600:]
+        edit_reaches_the_form(src, name)
+        print(f"main-saved {name!r} edited: refused on export and Redraw, Edit reaches its form:", redraw["failed"][0]["error"][:110])
+
+    # An inlay pocket replaced by this build next to a plug saved by main still has to fit it.
+    inlay = lambda name, part, depth: ("carvepath.v-carve-inlay", dict(
+        profiles=P(1), name=name, part=part, tool="T9", clear_tool="T1", pocket_depth=depth, preview=False))
+    letter = [s for s in SETUP if s[0] != "sketch.text"]
+    letter.insert(len(letter) - 1, ("sketch.text", dict(text="I", at=[40, 80], height=20)))
+    ok(old.run(Setup(letter) + [inlay("female", "female", 3), inlay("male", "male", 3), export("main-inlay.zip")], save="main-inlay.sc"))
+    assert program("main-inlay.zip")
+    out = failed(new.run([inlay("female", "female", 4), export("mixed-inlay.zip")], src="main-inlay.sc"))
+    assert "no longer fit" in out and program("mixed-inlay.zip") is None, out[-600:]
+    ok(new.run([inlay("female", "female", 3), export("mixed-inlay-fits.zip")], src="main-inlay.sc"))
+    assert program("mixed-inlay-fits.zip")
+    print("mixed inlay: a pocket replaced at 4 mm beside a main-saved 3 mm plug is refused; at 3 mm it exports")
     # The older exporter refuses a partial pick saved by this build, edited or not, rather than
     # cut other letters of the edited text.
     for words in ("SHOP", "WORKSHOP", "SHED"):

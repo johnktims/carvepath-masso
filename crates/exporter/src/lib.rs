@@ -246,7 +246,19 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             return Err(bad("toolpaths", format!("no toolpath called '{w}' (the design has: {})", names.join(", "))));
         }
     }
-    carvepath_engine::job::inlay_pairs_match(&job.toolpaths).map_err(|e| bad("toolpaths", e.0))?;
+    // Each inlay part's shapes as they are now, a sketch read once.
+    let mut sketches: std::collections::HashMap<String, Option<carvepath_engine::Sketch>> = Default::default();
+    let shapes = |def: &carvepath_engine::job::ToolpathDef| {
+        if !matches!(def.kind, Kind::Inlay { .. }) {
+            return None;
+        }
+        let sketch = sketches.entry(def.sketch.clone()).or_insert_with(|| {
+            run("sketch.inspect", json!({ "sketch": def.sketch })).ok().and_then(|s| carvepath_engine::parse_sketch(&s.to_string()).ok())
+        });
+        def.shapes(sketch.as_ref()?)
+    };
+    carvepath_engine::job::inlay_pairs_match(&job.toolpaths, shapes).map_err(|e| bad("toolpaths", e.0))?;
+    let mut seen = std::collections::HashMap::new();
     // Operations with the side they cut: from the sketch's facing (up: side 1, down: side 2).
     let mut ops: SideOps = Vec::new();
     let mut pairs = Pairs::default();
@@ -258,6 +270,11 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             wrapped_engrave_sketch(def)?;
         }
         inlay_tool_numbers(def, setup)?;
+        // Picks saved by an earlier build no longer say what to cut once their sketch changed.
+        carvepath_engine::job::check_legacy_picks(job, def, setup, &mut seen, |cmd, params| {
+            run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
+        })
+        .map_err(|e| bad("toolpaths", e.0))?;
         let (o, side) = carvepath_engine::job::rebuild(def, meta, setup, &mut models, |cmd, params| {
             run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
         })

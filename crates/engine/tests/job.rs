@@ -1069,8 +1069,10 @@ fn a_separate_pocket_and_plug_must_still_fit_each_other() {
         Some(c.clone()),
         InlayPart::Male,
     );
-    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), plug.clone()]).is_ok());
-    let e = inlay_pairs_match(&[pocket(4.0, 3.8), plug.clone()]).unwrap_err().0;
+    let board = sign("SHOP");
+    let by = |d: &ToolpathDef| d.shapes(&board);
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), plug.clone()], by).is_ok());
+    let e = inlay_pairs_match(&[pocket(4.0, 3.8), plug.clone()], by).unwrap_err().0;
     assert!(e.starts_with("Pocket (pocket) and Plug (plug)") && e.contains("4 mm") && e.contains("3 mm"), "{e}");
     let other_bit = inlay_def(
         "Plug",
@@ -1080,10 +1082,23 @@ fn a_separate_pocket_and_plug_must_still_fit_each_other() {
         Some(c),
         InlayPart::Male,
     );
-    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), other_bit]).unwrap_err().0.contains("90 deg"));
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), other_bit], by).unwrap_err().0.contains("90 deg"));
     // Other shapes of the same sketch are another inlay.
-    let elsewhere = ToolpathDef { profiles: vec![1], follow: None, picked_from: None, ..plug };
-    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere]).is_ok());
+    let elsewhere = ToolpathDef { profiles: vec![1], follow: None, picked_from: None, ..plug.clone() };
+    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere.clone()], by).is_ok());
+    // Where the picks can't be resolved, parts in one sketch are taken to cut the same shapes.
+    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere], |_| None).is_err());
+    // A pocket replaced by this build (following the text) and a plug saved by an earlier one
+    // (index 1) cut the same letter: still checked against each other.
+    let letter = sign("I");
+    let mut followed = ToolpathDef { profiles: vec![1], ..pocket(4.0, 3.8) };
+    followed.keep_picks(&letter).unwrap();
+    assert_eq!(followed.follow, Some(Follow::Text { link: "j1".into() }));
+    let legacy = ToolpathDef { profiles: vec![1], ..plug };
+    let e = inlay_pairs_match(&[followed.clone(), legacy.clone()], |d| d.shapes(&letter)).unwrap_err().0;
+    assert!(e.contains("no longer fit"), "{e}");
+    let matching = ToolpathDef { profiles: vec![1], ..pocket(3.0, 2.8) };
+    assert!(inlay_pairs_match(&[matching, legacy], |d| d.shapes(&letter)).is_ok());
 }
 
 /// A board outline (drawn) with a text of 25 mm "letters" (squares made by the text link `j1`)

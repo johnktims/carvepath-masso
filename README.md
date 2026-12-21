@@ -317,7 +317,10 @@ A toolpath made from every closed shape of a text, or of a whole sketch, follows
 words and Redraw and export cut every letter of the new text, with nothing to pick again. A
 toolpath made from only some of the shapes is refused on Redraw and export, by name, once its
 sketch gains or loses shapes, a picked shape changes or the words of its text change: edit it and
-pick again. Toolpaths picked by earlier releases keep their saved picks as before. The status is checked
+pick again. Toolpaths picked by earlier releases cut as before while their sketch and the setup are
+unchanged; once either changes (Changed: Redraw) they are refused the same way until picked again,
+since their saved picks can't say which shapes they meant. Edit still opens the form, with the
+stale picks cleared. The status is checked
 whenever a Carvepath command runs (press **Toolpaths** to check now), and is blank for toolpaths
 made before 0.2.4 until they are redrawn.
 
