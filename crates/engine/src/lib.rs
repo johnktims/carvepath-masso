@@ -55,6 +55,32 @@ pub struct Sketch {
     pub name: String,
     pub curves: Vec<Curve>,
     pub profiles: Vec<Profile>,
+    /// What the sketch's linked curves come from (`sketch.inspect` links): a text's words, ...
+    #[serde(default)]
+    pub links: Vec<Link>,
+}
+
+/// A group of sketch curves made by one host tool, such as the letters of one `sketch.text`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Link {
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub source: serde_json::Value,
+}
+
+impl Sketch {
+    /// The link every curve of a profile's outline was made by (a text's `j1`), if they share one.
+    pub fn profile_link(&self, profile: &Profile) -> Option<&str> {
+        let mut links = profile.curves.iter().map(|id| self.curves.iter().find(|c| &c.id == id).and_then(|c| c.link.as_deref()));
+        let first = links.next()??;
+        links.all(|l| l == Some(first)).then_some(first)
+    }
+    /// The words of a text link, if the sketch has that text.
+    pub fn text_of(&self, link: &str) -> Option<&str> {
+        self.links.iter().find(|l| l.id == link && l.kind == "text").and_then(|l| l.source["text"].as_str())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +102,9 @@ pub struct Curve {
     pub rho: Option<f64>,
     #[serde(default)]
     pub construction: bool,
+    /// The link that made this curve (`j1` for the letters of a text), if any.
+    #[serde(default)]
+    pub link: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

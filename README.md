@@ -311,7 +311,13 @@ Its **Time** column is each toolpath's cut time, and the **Total** row the whole
 says whether a toolpath still matches the design: **Changed: Redraw** once its sketch or body, or
 the Job or Machine Setup, has changed since it was made. Click it, then **Redraw**, to make it
 again from its settings, or press **Redraw changed** for all of them. Exported G-code
-is always made from the design as it is; only the drawing and time go stale. The status is checked
+is always made from the design as it is; only the drawing and time go stale.
+
+A toolpath made from every closed shape of a text, or of a whole sketch, follows it: edit the
+words and Redraw and export cut every letter of the new text, with nothing to pick again. A
+toolpath made from only some of the shapes is refused on Redraw and export, by name, once its
+sketch gains or loses shapes, a picked shape changes or the words of its text change: edit it and
+pick again. Toolpaths picked by earlier releases keep their saved picks as before. The status is checked
 whenever a Carvepath command runs (press **Toolpaths** to check now), and is blank for toolpaths
 made before 0.2.4 until they are redrawn.
 

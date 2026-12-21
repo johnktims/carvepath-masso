@@ -816,6 +816,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind,
         };
@@ -854,6 +856,8 @@ mod tests {
             name: "Seam".into(),
             sketch: "Marks".into(),
             profiles: vec![],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             drawn: None,
             form: None,
@@ -1120,6 +1124,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind: Kind::Inlay {
                 inlay: InlayParams::default(),
@@ -1153,6 +1159,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind: Kind::Inlay {
                 inlay: InlayParams { pocket_depth, start_depth, male_depth: 1.0, margin: 8.0 },

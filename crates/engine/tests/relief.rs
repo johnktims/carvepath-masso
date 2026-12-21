@@ -345,7 +345,17 @@ fn block_filling_its_map() -> Heightmap {
 }
 
 fn def_for(kind: carvepath_engine::job::Kind) -> carvepath_engine::job::ToolpathDef {
-    carvepath_engine::job::ToolpathDef { name: "3D".into(), sketch: "Relief".into(), profiles: vec![], curves: vec![], drawn: None, form: None, kind }
+    carvepath_engine::job::ToolpathDef {
+        name: "3D".into(),
+        sketch: "Relief".into(),
+        profiles: vec![],
+        follow: None,
+        picked_from: None,
+        curves: vec![],
+        drawn: None,
+        form: None,
+        kind,
+    }
 }
 
 /// Where the tool's centre goes while cutting, and the deepest cut with the centre just past

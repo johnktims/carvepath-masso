@@ -6,6 +6,13 @@ from this repository and released together.
 
 ## Unreleased
 
+- Fixed: editing the words of a text no longer carves only part of the new text. A toolpath made
+  from every closed shape of a text (or of its whole sketch) now follows it, and Redraw and export
+  cut every letter of the new words, as a fresh toolpath of them would. A toolpath made from only
+  some of the shapes is refused, naming it, on Redraw and export once its sketch gains or loses
+  shapes, a picked shape changes or its text's words change; it never cuts other shapes silently.
+  Such picks are saved in a form earlier builds refuse to read rather than cut part of a word.
+  Toolpaths picked by earlier builds keep their picks and export the same bytes.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the

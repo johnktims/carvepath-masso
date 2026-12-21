@@ -288,6 +288,7 @@ fn redraw_named(job: &carvepath_engine::job::Job, name: &str) -> Result<Value, P
     };
     // In the job's units now, as Edit reopens it.
     let mut params = params.clone();
+    refresh_profile_selection(t, &mut params)?;
     refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
@@ -367,12 +368,41 @@ pub fn edit(p: &Value) -> Result<Value, PluginError> {
     // Reopened in the job's units now: a form filled in inches reopens in mm after the Job Setup
     // changed to mm, the same cut in either.
     let mut params = params.clone();
+    refresh_profile_selection(t, &mut params)?;
     refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
     forms::open(entry, &params.to_string())?;
     refresh()?;
     Ok(json!({ "editing": name, "entry": entry }))
+}
+
+/// Update the form's picks to the profiles the toolpath cuts now before Edit or Redraw: every
+/// profile of a followed text or sketch, or some picked profiles where they are now. A pick that
+/// can no longer be told apart is refused, naming the toolpath, rather than cut as other shapes.
+fn refresh_profile_selection(t: &carvepath_engine::job::ToolpathDef, params: &mut Value) -> Result<(), PluginError> {
+    if t.follow.is_none() && t.picked_from.is_none() {
+        return Ok(());
+    }
+    let Some(first) = params["profiles"].as_array().and_then(|a| a.iter().find(|p| p.get("index").is_some())).cloned() else {
+        return Err(crate::bad("profiles", format!("{}: the saved selection is incomplete: edit the toolpath and pick again", t.name)));
+    };
+    let inspected = crate::run("sketch.inspect", json!({ "sketch": t.sketch }))?;
+    let sketch = carvepath_engine::parse_sketch(&inspected.to_string()).map_err(|e| crate::bad("profiles", e.0))?;
+    let indices = t.profile_indices(&sketch).map_err(|e| crate::bad("profiles", e.0))?;
+    let curves =
+        params["profiles"].as_array().map(|a| a.iter().filter(|p| p.get("index").is_none()).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let mut picks: Vec<Value> = indices
+        .into_iter()
+        .map(|index| {
+            let mut pick = first.clone();
+            pick["index"] = json!(index);
+            pick
+        })
+        .collect();
+    picks.extend(curves);
+    params["profiles"] = Value::Array(picks);
+    Ok(())
 }
 
 /// Update stored form picks to the selected shapes' current profile indices before Edit or

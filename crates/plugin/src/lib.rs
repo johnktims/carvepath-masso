@@ -626,7 +626,7 @@ fn new_def(job: &Job, kind: Kind, p: &Value, sketch: String, profiles: Vec<usize
     // The form, named as saved, so reopening it replaces this toolpath.
     let mut form = form.clone();
     form["params"]["name"] = json!(name);
-    ToolpathDef { name, sketch, profiles, curves, drawn: Some(flag(p, "preview", true)), form: Some(form), kind }
+    ToolpathDef { name, sketch, profiles, follow: None, picked_from: None, curves, drawn: Some(flag(p, "preview", true)), form: Some(form), kind }
 }
 
 /// Save `def` in the design's list together with `values` (images or models it keeps, the setup)
@@ -966,7 +966,9 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
     let plane = Plane::of_sketch(&inspected).ok_or_else(|| bad("sketch", "sketch.inspect gave no world_plane"))?;
     let sketch = parse_sketch(&inspected.to_string()).map_err(|e| bad("sketch", e.to_string()))?;
     let (mut job, st) = read_job_setup()?;
-    let def = new_def(&job, kind, p, sketch.name.clone(), profiles, curves, form);
+    let mut def = new_def(&job, kind, p, sketch.name.clone(), profiles, curves, form);
+    // Every profile of a text or of the sketch: the toolpath follows its edits from now on.
+    def.keep_picks(&sketch).map_err(|e| bad("profiles", e.to_string()))?;
     // Compute now: it checks the settings against the geometry before saving.
     let ops = compute(&def, &sketch).map_err(|e| bad("settings", e.to_string()))?;
     let name = def.name.clone();
@@ -1936,6 +1938,8 @@ mod tests {
                 name: name.into(),
                 sketch: "Sketch".into(),
                 profiles: vec![0],
+                follow: None,
+                picked_from: None,
                 curves: vec![],
                 drawn: Some(false),
                 form: None,
@@ -2013,6 +2017,8 @@ mod tests {
                 name: name.into(),
                 sketch: "Sketch".into(),
                 profiles: vec![0],
+                follow: None,
+                picked_from: None,
                 curves: vec![],
                 drawn: Some(false),
                 form: None,
