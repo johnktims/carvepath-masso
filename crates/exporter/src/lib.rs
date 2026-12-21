@@ -86,9 +86,14 @@ fn filed_name(toolpath: &str, blank: Blank) -> String {
 }
 
 /// Check the actual selected spindle tools for the MASSO post. T0 and T101+ are reserved for
-/// other devices; an inlay's V-bit and clearing end mill are different physical tools.
+/// other devices; an inlay's (or a V-carve's) V-bit and clearing end mill are different physical
+/// tools. A V-carve is checked only with a numbered clearing tool, so older ones export as before.
 fn inlay_tool_numbers(def: &carvepath_engine::job::ToolpathDef, setup: &Setup) -> Result<(), PluginError> {
-    let Kind::Inlay { v_tool, clear_tool, .. } = &def.kind else { return Ok(()) };
+    let (v_tool, clear_tool) = match &def.kind {
+        Kind::Inlay { v_tool, clear_tool, .. } => (v_tool, clear_tool),
+        Kind::Vcarve { v_tool, clear_tool, .. } if clear_tool.as_ref().is_some_and(|t| t.number.is_some()) => (v_tool, clear_tool),
+        _ => return Ok(()),
+    };
     if setup.machine_or_default().dialect != Dialect::Masso {
         return Ok(());
     }
@@ -1139,6 +1144,33 @@ mod tests {
         assert!(error_text(&inlay_tool_numbers(&def(1, 1), &setup).unwrap_err()).contains("different cutters"));
         setup.machine.as_mut().unwrap().dialect = Dialect::Grbl;
         assert!(inlay_tool_numbers(&def(111, 1), &setup).is_ok());
+    }
+
+    #[test]
+    fn masso_vcarve_clearing_tool_numbers_are_checked_only_when_numbered() {
+        use carvepath_engine::job::ToolpathDef;
+        use carvepath_engine::ops::Tool;
+        let setup =
+            Setup { machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }), ..Default::default() };
+        let def = |bit: Option<u32>, clear: Option<Option<u32>>| ToolpathDef {
+            name: "Panel".into(),
+            sketch: "Panel".into(),
+            drawn: None,
+            form: None,
+            profiles: vec![0],
+            curves: vec![],
+            kind: Kind::Vcarve {
+                params: Default::default(),
+                v_tool: Tool { kind: ToolKind::VBit, number: bit, ..Tool::default() },
+                clear_tool: clear.map(|number| Tool { number, ..Tool::default() }),
+            },
+        };
+        assert!(inlay_tool_numbers(&def(Some(9), Some(Some(2))), &setup).is_ok());
+        assert!(error_text(&inlay_tool_numbers(&def(Some(9), Some(Some(9))), &setup).unwrap_err()).contains("different cutters"));
+        assert!(error_text(&inlay_tool_numbers(&def(Some(9), Some(Some(101))), &setup).unwrap_err()).contains("T1 through T100"));
+        // Without a numbered clearing tool a V-carve exports as it always did.
+        assert!(inlay_tool_numbers(&def(Some(0), None), &setup).is_ok());
+        assert!(inlay_tool_numbers(&def(Some(0), Some(None)), &setup).is_ok());
     }
 
     #[test]

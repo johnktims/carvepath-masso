@@ -1011,6 +1011,57 @@ fn a_library_clearing_tool_keeps_its_number_name_and_feeds() {
 }
 
 #[test]
+fn a_vcarve_takes_a_library_clearing_tool_and_refuses_others() {
+    let (p, v, c) = shop_tools();
+    let lib = Tool { diameter: 6.35, feed: 3660.0, plunge_feed: 1000.0, rpm: 16000.0, pass_depth: 1.8, number: Some(2), ..c };
+    let base = Params { max_depth: 5.0, stepdown: 0.0, ..p };
+    let fresh = || Kind::Vcarve { params: base, v_tool: v.clone(), clear_tool: None };
+    let mut kind = fresh();
+    kind.use_library_clear_tool(&lib).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(t), .. } = &kind else { panic!() };
+    assert_eq!((t.number, t.feed, t.plunge_feed, t.rpm), (Some(2), 3660.0, 1000.0, 16000.0));
+    assert_eq!((params.flat_tool_diameter, params.stepdown, t.pass_depth), (6.35, 1.8, 1.8));
+    // The toolpath's own stepdown wins over the tool's pass depth.
+    let mut own = Kind::Vcarve { params: Params { stepdown: 1.0, ..base }, v_tool: v.clone(), clear_tool: None };
+    own.use_library_clear_tool(&lib).unwrap();
+    let Kind::Vcarve { params, .. } = &own else { panic!() };
+    assert_eq!(params.stepdown, 1.0);
+    // Not a flat end mill, or the V-bit's number: refused, and nothing changes.
+    for kind_of in [ToolKind::VBit, ToolKind::BallNose, ToolKind::Drill] {
+        let mut k = fresh();
+        let e = k.use_library_clear_tool(&Tool { kind: kind_of, ..lib.clone() }).unwrap_err();
+        assert!(e.0.contains("flat end mill"), "{}", e.0);
+        assert!(matches!(k, Kind::Vcarve { clear_tool: None, .. }));
+    }
+    let mut k = fresh();
+    let e = k.use_library_clear_tool(&Tool { number: v.number, ..lib.clone() }).unwrap_err();
+    assert!(e.0.contains("same T"), "{}", e.0);
+    // Its clearing is cut by the library tool in layers no deeper than its pass depth, the first
+    // starting at the surface.
+    let panel = serde_json::json!({"name": "Panel", "curves": [
+        {"id": "a", "type": "line", "start_at": [40.0, 40.0], "end_at": [140.0, 40.0]},
+        {"id": "b", "type": "line", "start_at": [140.0, 40.0], "end_at": [140.0, 100.0]},
+        {"id": "c", "type": "line", "start_at": [140.0, 100.0], "end_at": [40.0, 100.0]},
+        {"id": "d", "type": "line", "start_at": [40.0, 100.0], "end_at": [40.0, 40.0]}],
+        "profiles": [{"index": 0, "curves": ["a", "b", "c", "d"], "holes": []}]});
+    let sketch = parse_sketch(&panel.to_string()).unwrap();
+    let def =
+        ToolpathDef { name: "Deep".into(), sketch: sketch.name.clone(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind };
+    let ops = compute(&def, &sketch).unwrap();
+    assert_eq!(ops.iter().map(|o| o.tool.number).collect::<Vec<_>>(), vec![Some(2), v.number], "clearing first, then the V-bit");
+    let (mut levels, starts) = clearing_levels(&ops, "Deep");
+    levels.sort_by(|a, b| b.total_cmp(a));
+    assert_eq!(levels.len(), 3, "5 mm in 1.8 mm passes is 3 layers: {levels:?}");
+    let mut above = 0.0;
+    for z in &levels {
+        assert!(above - z <= 1.8 + 1e-9, "{levels:?}");
+        above = *z;
+    }
+    assert!((above + 5.0).abs() < 1e-9, "{levels:?}");
+    assert!(starts.iter().cloned().fold(f64::MIN, f64::max).abs() < 1e-9, "the first layer ramps in from the surface: {starts:?}");
+}
+
+#[test]
 fn gap_settings_convert_to_and_from_the_start_and_plug_depths() {
     let ip = InlayParams::from_gaps(5.0, 0.4, 1.2, 6.0);
     assert!((ip.start_depth - 4.6).abs() < 1e-12 && ip.male_depth == 1.2);

@@ -360,9 +360,10 @@ pub fn form_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &
     });
 }
 
-/// Dialog defaults for an inlay's Clearing tool: a dropdown of the Tool Database's numbered end
-/// mills (the smallest first, as the default), then None; the chosen one's diameter shown in the
-/// diameter field and named in the hint.
+/// Dialog defaults for a V-carve's or an inlay's Clearing tool: a dropdown of the Tool Database's
+/// numbered end mills (the smallest first), then None; the chosen one's diameter shown in the
+/// diameter field and named in the hint. An inlay defaults to the smallest end mill; a V-carve to
+/// None, so a new or older V-carve cuts as it did before (the diameter field, 0: V-bit only).
 pub fn clear_tool_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &mut Value) {
     let has = |f: &str| crate::units_table::PROPS.iter().any(|(e, fs)| *e == entry && fs.contains(&f));
     if !has("clear_tool") {
@@ -385,7 +386,7 @@ pub fn clear_tool_defaults(entry: &str, values: &Value, units: setup::JobUnits, 
     }
     let mut choices: Vec<Value> = mills.iter().map(|(n, name, _)| tool_choice(*n, name)).collect();
     choices.push(none);
-    let default = format!("T{}", mills[0].0);
+    let default = if entry == "v-carve" { NO_TOOL.to_string() } else { format!("T{}", mills[0].0) };
     out["clear_tool"] = json!({ "default": default, "choices": choices });
     let given = values.get("clear_tool").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&default);
     if given == NO_TOOL {

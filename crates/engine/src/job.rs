@@ -203,14 +203,25 @@ impl Kind {
 }
 
 impl Kind {
-    /// An inlay's clearing tool from the Tool Database: its number, name, diameter, speeds and
-    /// feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of its own.
+    /// A V-carve's or an inlay's clearing tool from the Tool Database: its number, name, diameter,
+    /// speeds and feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of
+    /// its own. A V-carve's clearing tool must not share the V-bit's number (the V-bit is set first).
     pub fn use_library_clear_tool(&mut self, lib: &Tool) -> Result<(), Error> {
-        let Kind::Inlay { params, clear_tool, .. } = self else {
-            return err("only an inlay takes a clearing tool here");
+        let (whose, params, clear_tool, v_number) = match self {
+            Kind::Inlay { params, clear_tool, .. } => ("an inlay's", params, clear_tool, None),
+            Kind::Vcarve { params, clear_tool, v_tool } => ("a V-carve's", params, clear_tool, v_tool.number),
+            _ => return err("only a V-carve or an inlay takes a clearing tool here"),
         };
         if lib.kind != ToolKind::EndMill {
-            return err(format!("{} is a {:?}; an inlay's clearing tool must be a flat end mill", lib.name(), lib.kind));
+            return err(format!("{} is a {:?}; {whose} clearing tool must be a flat end mill", lib.name(), lib.kind));
+        }
+        if let Some(n) = lib.number
+            && v_number == Some(n)
+        {
+            return err(format!(
+                "{} and the V-bit are different cutters with the same T{n}; pick a clearing end mill with another number",
+                lib.name()
+            ));
         }
         if !(lib.diameter > 0.0) {
             return err(format!("{} has no diameter", lib.name()));
@@ -1038,7 +1049,7 @@ pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate
     let mut def = def.clone();
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
-        if let Kind::Inlay { clear_tool: Some(ct), .. } = &mut def.kind {
+        if let Kind::Inlay { clear_tool: Some(ct), .. } | Kind::Vcarve { clear_tool: Some(ct), .. } = &mut def.kind {
             crate::library::feeds_for_job(ct, &lib, setup);
         }
     }
