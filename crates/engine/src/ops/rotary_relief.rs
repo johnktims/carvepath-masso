@@ -349,6 +349,8 @@ mod tests {
                 name: "Relief 1".into(),
                 sketch: String::new(),
                 profiles: vec![],
+                follow: None,
+                picked_from: None,
                 curves: vec![],
                 drawn: Some(false),
                 form: None,

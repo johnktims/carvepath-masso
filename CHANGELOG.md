@@ -73,6 +73,18 @@ from this repository and released together.
   with no offset, and a model inside its material exports byte for byte as before.
 - Fixed: a Sketch machining boundary that extends beyond the material is clipped to the
   material when Job Setup is present, including after a positive boundary offset.
+- Fixed: editing the words of a text no longer carves only part of the new text. A toolpath made
+  from every closed shape of a text (or of its whole sketch) now follows it, and Redraw and export
+  cut every letter of the new words, as a fresh toolpath of them would. A toolpath made from only
+  some of the shapes is refused, naming it, on Redraw and export once its sketch gains or loses
+  shapes, a picked shape changes or its text's words change; it never cuts other shapes silently.
+  Such picks are saved in a form earlier builds refuse to read rather than cut part of a word.
+  Toolpaths picked by earlier builds export the same bytes while their sketch and setup are
+  unchanged, and are refused by name, on Redraw and export, once either changes; Edit opens their
+  form with the stale picks cleared. Picks of a sketch holding text made before 0.2.4 (no
+  record of what the toolpath was made from) are refused even unchanged and need picking once
+  more; Redraw changed lists them as failed. A pocket and plug kept in different forms that cut the same
+  shapes are still checked against each other.
 - Fixed: reordering a boundary sketch's profiles no longer silently changes the picked shapes
   in a saved 3D toolpath. If an edited multi-profile sketch cannot be matched, export asks for
   a fresh selection.

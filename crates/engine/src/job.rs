@@ -300,6 +300,16 @@ pub struct ToolpathDef {
     /// closed profile of the sketch, counters of letters left out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<usize>,
+    /// Picks of every profile of the sketch, or of one text in it: the toolpath cuts every
+    /// profile it has now, so editing the words keeps the whole text (`profiles` is then empty).
+    /// Saved in place of `profiles`, which older readers then refuse instead of cutting a part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+    /// For a pick of some of the sketch's profiles: what they were when picked, so a sketch that
+    /// since gained or lost profiles, or whose picked shapes changed, is refused. Saved with
+    /// `profiles` as `{indices, count, curves, texts}`, which older readers refuse too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked_from: Option<PickedFrom>,
     /// Sketch curves picked to cut, by id (open lines for Fluting and Quick Engrave).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub curves: Vec<String>,
@@ -315,29 +325,161 @@ pub struct ToolpathDef {
     pub kind: Kind,
 }
 
+/// What a pick of every profile of a sketch, or of one text, follows as the sketch changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "follow", rename_all = "snake_case")]
+pub enum Follow {
+    /// Every closed profile of the sketch.
+    Sketch,
+    /// Every closed profile of one text in the sketch, by its `sketch.inspect` link (`j1`).
+    Text { link: String },
+}
+
+/// What some picked profiles of a sketch were when picked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PickedFrom {
+    /// How many closed profiles the sketch had.
+    pub count: usize,
+    /// Each picked profile's outline, by curve id, in the order of `profiles`.
+    pub curves: Vec<Vec<String>>,
+    /// The words of each text a picked profile belongs to, by link id.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub texts: std::collections::BTreeMap<String, String>,
+}
+
 impl ToolpathDef {
+    /// Keep how `profiles`, just picked in `sketch`, follow later edits of it: every profile of
+    /// one text or of the whole sketch becomes a [`Follow`]; some of them, a [`PickedFrom`].
+    pub fn keep_picks(&mut self, sketch: &Sketch) -> Result<(), Error> {
+        self.follow = None;
+        self.picked_from = None;
+        if self.profiles.is_empty() {
+            return Ok(());
+        }
+        let mut picked = Vec::new();
+        for i in &self.profiles {
+            picked.push(sketch.profiles.iter().find(|p| p.index == *i).ok_or_else(|| self.gone(sketch))?);
+        }
+        let all = |of: &dyn Fn(&crate::Profile) -> bool| {
+            let want: std::collections::BTreeSet<usize> = sketch.profiles.iter().filter(|p| of(p)).map(|p| p.index).collect();
+            !want.is_empty() && want == self.profiles.iter().copied().collect()
+        };
+        let link = sketch.profile_link(picked[0]).filter(|l| sketch.text_of(l).is_some()).map(String::from);
+        if let Some(link) = link.filter(|l| all(&|p| sketch.profile_link(p) == Some(l.as_str()))) {
+            self.follow = Some(Follow::Text { link });
+        } else if all(&|_| true) {
+            self.follow = Some(Follow::Sketch);
+        } else {
+            let texts = picked
+                .iter()
+                .filter_map(|p| sketch.profile_link(p))
+                .filter_map(|l| sketch.text_of(l).map(|t| (l.to_string(), t.to_string())))
+                .collect();
+            let curves = picked.iter().map(|p| p.curves.clone()).collect();
+            self.picked_from = Some(PickedFrom { count: sketch.profiles.len(), curves, texts });
+            return Ok(());
+        }
+        self.profiles.clear();
+        Ok(())
+    }
+
+    fn gone(&self, sketch: &Sketch) -> Error {
+        Error(format!("{}: a picked shape is no longer in sketch '{}' (it was edited): edit the toolpath and pick again", self.name, sketch.name))
+    }
+
+    /// The profiles of `sketch` this toolpath cuts now (indices), empty for the whole sketch.
+    /// Refused when a pick of some profiles can no longer be told apart in the edited sketch.
+    pub fn profile_indices(&self, sketch: &Sketch) -> Result<Vec<usize>, Error> {
+        let ascending = |of: &dyn Fn(&crate::Profile) -> bool| {
+            let mut v: Vec<usize> = sketch.profiles.iter().filter(|p| of(p)).map(|p| p.index).collect();
+            v.sort_unstable();
+            v
+        };
+        match &self.follow {
+            Some(Follow::Sketch) => {
+                let v = ascending(&|_| true);
+                if v.is_empty() {
+                    return err(format!("{}: sketch '{}' has no closed profiles", self.name, sketch.name));
+                }
+                return Ok(v);
+            }
+            Some(Follow::Text { link }) => {
+                let v = ascending(&|p| sketch.profile_link(p) == Some(link.as_str()));
+                if v.is_empty() {
+                    return err(format!(
+                        "{}: the text it was made from is no longer in sketch '{}': edit the toolpath and pick again",
+                        self.name, sketch.name
+                    ));
+                }
+                return Ok(v);
+            }
+            None => {}
+        }
+        let Some(from) = &self.picked_from else { return Ok(self.profiles.clone()) };
+        let changed = |why: &str| {
+            Error(format!(
+                "{}: {why} in sketch '{}' since its shapes were picked, so which to cut is unclear: edit the toolpath and pick again",
+                self.name, sketch.name
+            ))
+        };
+        if sketch.profiles.len() != from.count {
+            return Err(changed(&format!("the closed profiles went from {} to {}", from.count, sketch.profiles.len())));
+        }
+        for (link, words) in &from.texts {
+            if sketch.text_of(link) != Some(words.as_str()) {
+                return Err(changed(&format!("the text '{words}' was changed")));
+            }
+        }
+        if from.curves.len() != self.profiles.len() {
+            return Err(changed("the picks were saved incompletely"));
+        }
+        from.curves
+            .iter()
+            .map(|ids| {
+                let same = |p: &&crate::Profile| p.curves.len() == ids.len() && p.curves.iter().all(|id| ids.contains(id));
+                sketch.profiles.iter().find(same).map(|p| p.index).ok_or_else(|| changed("a picked shape was changed"))
+            })
+            .collect()
+    }
+
+    /// The profiles of `sketch` this toolpath cuts now, sorted (every one when it takes the
+    /// whole sketch), or None when its picks can't be resolved there.
+    pub fn shapes(&self, sketch: &Sketch) -> Option<Vec<usize>> {
+        let mut v = self.profile_indices(sketch).ok()?;
+        if v.is_empty() {
+            v = sketch.profiles.iter().map(|p| p.index).collect();
+        }
+        v.sort_unstable();
+        v.dedup();
+        Some(v)
+    }
+
+    /// Profile picks saved by an earlier build as bare indices, with no record of the shapes
+    /// they meant.
+    pub fn legacy_picks(&self) -> bool {
+        !self.profiles.is_empty() && self.follow.is_none() && self.picked_from.is_none()
+    }
+
     /// The sketch as this toolpath sees it: only the picked profiles and curves (with each
     /// profile's holes), or the whole sketch when nothing was picked.
     pub fn picked(&self, sketch: &Sketch) -> Result<Sketch, Error> {
-        if self.profiles.is_empty() && self.curves.is_empty() {
+        let indices = self.profile_indices(sketch)?;
+        if indices.is_empty() && self.curves.is_empty() {
             return Ok(sketch.clone());
         }
-        let gone = || {
-            Error(format!("{}: a picked shape is no longer in sketch '{}' (it was edited): edit the toolpath and pick again", self.name, sketch.name))
-        };
         let mut keep: std::collections::BTreeSet<String> = self.curves.iter().cloned().collect();
         let mut profiles = Vec::new();
-        for i in &self.profiles {
-            let p = sketch.profiles.iter().find(|p| p.index == *i).ok_or_else(gone)?;
+        for i in &indices {
+            let p = sketch.profiles.iter().find(|p| p.index == *i).ok_or_else(|| self.gone(sketch))?;
             keep.extend(p.curves.iter().cloned());
             keep.extend(p.holes.iter().flatten().cloned());
             profiles.push(p.clone());
         }
         if self.curves.iter().any(|c| !sketch.curves.iter().any(|x| &x.id == c)) {
-            return Err(gone());
+            return Err(self.gone(sketch));
         }
         let curves = sketch.curves.iter().filter(|c| keep.contains(&c.id)).cloned().collect();
-        Ok(Sketch { name: sketch.name.clone(), curves, profiles })
+        Ok(Sketch { name: sketch.name.clone(), curves, profiles, links: sketch.links.clone() })
     }
 }
 
@@ -416,6 +558,15 @@ impl Job {
         value["version"] = 1.into();
         if let Some(paths) = value["toolpaths"].as_array_mut() {
             for (saved, def) in paths.iter_mut().zip(&self.toolpaths) {
+                // Picks that know their shapes are saved where older readers expect bare profile
+                // indices, so they refuse the list rather than cut the indices of before (part of
+                // a longer text, or other letters of an edited one).
+                if let Some(follow) = saved.as_object_mut().and_then(|o| o.remove("follow")) {
+                    saved["profiles"] = follow;
+                } else if let Some(mut from) = saved.as_object_mut().and_then(|o| o.remove("picked_from")) {
+                    from["indices"] = saved["profiles"].take();
+                    saved["profiles"] = from;
+                }
                 if let Kind::RotaryRelief(p) = &def.kind {
                     saved["grid"] = p.grid.packed();
                 }
@@ -469,6 +620,20 @@ impl Job {
         }
         if let Some(paths) = value["toolpaths"].as_array_mut() {
             for saved in paths {
+                if let Some(picks) = saved.get_mut("profiles").and_then(|p| p.as_object_mut()) {
+                    let indices = picks.remove("indices");
+                    let picks = serde_json::Value::Object(std::mem::take(picks));
+                    match indices {
+                        Some(indices) => {
+                            saved["picked_from"] = picks;
+                            saved["profiles"] = indices;
+                        }
+                        None => {
+                            saved["follow"] = picks;
+                            saved["profiles"] = serde_json::json!([]);
+                        }
+                    }
+                }
                 if saved["type"] == "rotary_relief" {
                     let grid = crate::ops::RadiusGrid::unpacked(&saved["grid"])?;
                     saved["grid"] = serde_json::to_value(grid).map_err(|e| e.to_string())?;
@@ -570,6 +735,7 @@ impl Job {
 /// Compute one toolpath's operations from its sketch (sketch-plane mm).
 pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Error> {
     // Only what was picked, for every kind of toolpath.
+    let indices = def.profile_indices(sketch)?;
     let picked = def.picked(sketch)?;
     let sketch = &picked;
     let step = 0.15;
@@ -584,7 +750,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
         ops
     };
     let regions = || -> Result<Vec<crate::Region>, Error> {
-        let r = if def.profiles.is_empty() { crate::sketch_regions(sketch, step)?.0 } else { crate::picked_regions(sketch, &def.profiles, step)? };
+        let r = if indices.is_empty() { crate::sketch_regions(sketch, step)?.0 } else { crate::picked_regions(sketch, &indices, step)? };
         if r.is_empty() {
             return err(format!("{}: sketch '{}' has no closed profiles", def.name, sketch.name));
         }
@@ -760,16 +926,29 @@ pub fn inlay_notes(def: &ToolpathDef, ops: &[Operation]) -> Option<InlayNotes> {
 /// each other: a plug is cut for one pocket depth and V-bit angle, so a pocket edited on its own
 /// leaves the plug stale (it seats higher or lower than its glue gap). A two-blank pair is one
 /// toolpath and can't go stale. Checked over the whole job, so either part's export is refused.
-pub fn inlay_pairs_match(toolpaths: &[ToolpathDef]) -> Result<(), Error> {
+///
+/// `shapes` gives the profiles each part cuts now (see [`ToolpathDef::shapes`]), so picks kept in
+/// different forms (a followed text, and the indices of an earlier build) that cut the same shapes
+/// are compared as the same; where that can't be told (None), parts in one sketch are assumed to.
+pub fn inlay_pairs_match(toolpaths: &[ToolpathDef], mut shapes: impl FnMut(&ToolpathDef) -> Option<Vec<usize>>) -> Result<(), Error> {
     let part = |d: &ToolpathDef, want: InlayPart| match &d.kind {
         Kind::Inlay { inlay, params, part, .. } if *part == want => Some((inlay.pocket_depth, params.bit_angle_deg)),
         _ => None,
     };
+    let mut cut: HashMap<String, Option<Vec<usize>>> = HashMap::new();
+    let mut cut_by = |d: &ToolpathDef| cut.entry(d.name.clone()).or_insert_with(|| shapes(d)).clone();
     for f in toolpaths {
         let Some((fd, fa)) = part(f, InlayPart::Female) else { continue };
-        for m in toolpaths.iter().filter(|m| m.sketch == f.sketch && m.profiles == f.profiles && m.curves == f.curves) {
+        for m in toolpaths.iter().filter(|m| m.sketch == f.sketch && m.curves == f.curves) {
             let Some((md, ma)) = part(m, InlayPart::Male) else { continue };
-            if (fd - md).abs() > 1e-6 || (fa - ma).abs() > 1e-6 {
+            // Picks kept alike cut alike; only picks kept differently need the sketch.
+            let alike = m.profiles == f.profiles && m.follow == f.follow && m.picked_from == f.picked_from;
+            let same = alike
+                || match (cut_by(f), cut_by(m)) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+            if same && ((fd - md).abs() > 1e-6 || (fa - ma).abs() > 1e-6) {
                 return err(format!(
                     "{} (pocket) and {} (plug) cut the same shapes but no longer fit: the pocket is {} deep with a {} deg V-bit, \
                      the plug was made for {} with a {} deg V-bit. Give them the same pocket depth and V-bit, or make one \
@@ -1273,6 +1452,52 @@ pub fn sources_fingerprint(
     let job = setup.job.map(|j| crate::setup::JobSetup { cut_through: None, ..j });
     let st = serde_json::json!({ "job": job, "machine": setup.machine });
     Ok(fnv_hex(&format!("{source}|{st}")))
+}
+
+/// Refuses a toolpath whose profiles were picked by an earlier build (bare indices) once what it
+/// was made from has changed: an edited sketch may number its shapes differently (a text edited
+/// to more letters keeps the first indices, other letters), so the picks no longer say what to
+/// cut. Unchanged, it cuts as it always did. A toolpath made before fingerprints were kept has
+/// nothing to tell an edit by: in a sketch holding text (whose words may have been edited) it is
+/// refused too, even if unchanged, and needs picking once more; elsewhere it is left as it is.
+/// `seen` and `run` as for [`sources_fingerprint`].
+pub fn check_legacy_picks(
+    job: &Job,
+    def: &ToolpathDef,
+    setup: &crate::setup::Setup,
+    seen: &mut HashMap<String, String>,
+    run: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, Error>,
+) -> Result<(), Error> {
+    if !def.legacy_picks() || def.kind.relief().is_some() || def.kind.image().is_some() {
+        return Ok(());
+    }
+    let Some(then) = job.sources.get(&def.name) else {
+        let mut run = run;
+        let inspected = match run("sketch.inspect", serde_json::json!({ "sketch": def.sketch })) {
+            Ok(v) => v,
+            // A missing sketch is refused when the toolpath is made from it.
+            Err(e) if is_gone(&e.0) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let sketch = crate::parse_sketch(&inspected.to_string()).map_err(|e| Error(format!("{}: {e}", def.name)))?;
+        if sketch.links.iter().any(|l| l.kind == "text") {
+            return err(format!(
+                "{}: its shapes were picked by an earlier Carvepath that kept no record of what they were, and sketch '{}' holds \
+                 text whose words may have been edited since, so which shapes the picks mean is unclear: edit the toolpath and \
+                 pick them again",
+                def.name, def.sketch
+            ));
+        }
+        return Ok(());
+    };
+    if &sources_fingerprint(def, setup, seen, run)? != then {
+        return err(format!(
+            "{}: its shapes were picked by an earlier Carvepath, and sketch '{}' or the setup has changed since, so which shapes \
+             the picks mean now is unclear: edit the toolpath and pick them again",
+            def.name, def.sketch
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a failed read says the sketch or body isn't in the design.

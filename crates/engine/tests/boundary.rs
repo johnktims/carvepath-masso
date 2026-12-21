@@ -42,7 +42,17 @@ fn finish() -> FinishParams {
 }
 
 fn def(kind: Kind) -> ToolpathDef {
-    ToolpathDef { name: "3D".into(), sketch: "Relief".into(), profiles: vec![], curves: vec![], drawn: None, form: None, kind }
+    ToolpathDef {
+        name: "3D".into(),
+        sketch: "Relief".into(),
+        profiles: vec![],
+        follow: None,
+        picked_from: None,
+        curves: vec![],
+        drawn: None,
+        form: None,
+        kind,
+    }
 }
 
 fn with_boundary(kind: Kind, b: Boundary) -> Kind {

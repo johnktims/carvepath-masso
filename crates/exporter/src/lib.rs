@@ -255,7 +255,19 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             return Err(bad("toolpaths", format!("no toolpath called '{w}' (the design has: {})", names.join(", "))));
         }
     }
-    carvepath_engine::job::inlay_pairs_match(&job.toolpaths).map_err(|e| bad("toolpaths", e.0))?;
+    // Each inlay part's shapes as they are now, a sketch read once.
+    let mut sketches: std::collections::HashMap<String, Option<carvepath_engine::Sketch>> = Default::default();
+    let shapes = |def: &carvepath_engine::job::ToolpathDef| {
+        if !matches!(def.kind, Kind::Inlay { .. }) {
+            return None;
+        }
+        let sketch = sketches.entry(def.sketch.clone()).or_insert_with(|| {
+            run("sketch.inspect", json!({ "sketch": def.sketch })).ok().and_then(|s| carvepath_engine::parse_sketch(&s.to_string()).ok())
+        });
+        def.shapes(sketch.as_ref()?)
+    };
+    carvepath_engine::job::inlay_pairs_match(&job.toolpaths, shapes).map_err(|e| bad("toolpaths", e.0))?;
+    let mut seen = std::collections::HashMap::new();
     // Operations with the side they cut: from the sketch's facing (up: side 1, down: side 2).
     blank_names_unshared(job.toolpaths.iter().filter(|t| wanted.is_empty() || wanted.contains(&t.name)))?;
     let mut ops: SideOps = Vec::new();
@@ -270,6 +282,11 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
         // Checked as the job will cut them: a clearing tool's number is its number on this machine.
         let resolved = carvepath_engine::job::with_job_feeds(def, meta, setup).map_err(|e| bad("toolpaths", e.0))?;
         inlay_tool_numbers(&resolved, setup)?;
+        // Picks saved by an earlier build no longer say what to cut once their sketch changed.
+        carvepath_engine::job::check_legacy_picks(job, def, setup, &mut seen, |cmd, params| {
+            run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
+        })
+        .map_err(|e| bad("toolpaths", e.0))?;
         let (o, side) = carvepath_engine::job::rebuild(def, meta, setup, &mut models, |cmd, params| {
             run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
         })
@@ -868,6 +885,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind,
         };
@@ -906,6 +925,8 @@ mod tests {
             name: "Seam".into(),
             sketch: "Marks".into(),
             profiles: vec![],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             drawn: None,
             form: None,
@@ -1213,6 +1234,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind: Kind::Inlay {
                 inlay: InlayParams::default(),
@@ -1241,6 +1264,8 @@ mod tests {
         let setup =
             Setup { machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }), ..Default::default() };
         let def = |bit: Option<u32>, clear: Option<Option<u32>>| ToolpathDef {
+            follow: None,
+            picked_from: None,
             name: "Panel".into(),
             sketch: "Panel".into(),
             drawn: None,
@@ -1276,7 +1301,17 @@ mod tests {
         let meta = json!({ DESIGN_KEY: copy_value("shop", &lib) });
         let mut kind = Kind::Vcarve { params: Default::default(), v_tool: v, clear_tool: None };
         kind.use_library_clear_tool(&clear).unwrap();
-        let def = ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), drawn: None, form: None, profiles: vec![0], curves: vec![], kind };
+        let def = ToolpathDef {
+            follow: None,
+            picked_from: None,
+            name: "Panel".into(),
+            sketch: "Panel".into(),
+            drawn: None,
+            form: None,
+            profiles: vec![0],
+            curves: vec![],
+            kind,
+        };
         let setup = |machine: &str| Setup {
             machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }),
             material_name: Some("Softwood".into()),
@@ -1303,6 +1338,8 @@ mod tests {
             drawn: None,
             form: None,
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             kind: Kind::Inlay {
                 inlay: InlayParams { pocket_depth, start_depth, male_depth: 1.0, margin: 8.0 },
@@ -1324,6 +1361,8 @@ mod tests {
         use carvepath_engine::job::{InlayPart, Kind, ToolpathDef};
         use carvepath_engine::ops::InlayParams;
         let def = |name: &str, kind: Kind| ToolpathDef {
+            follow: None,
+            picked_from: None,
             name: name.into(),
             sketch: "Motif".into(),
             drawn: None,

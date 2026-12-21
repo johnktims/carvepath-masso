@@ -327,6 +327,8 @@ fn redraw_named(job: &carvepath_engine::job::Job, name: &str) -> Result<Value, P
     };
     // In the job's units now, as Edit reopens it.
     let mut params = params.clone();
+    check_legacy_picks(job, t)?;
+    refresh_profile_selection(t, &mut params)?;
     refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
@@ -352,7 +354,12 @@ pub fn redraw_changed() -> Result<Value, PluginError> {
     let changed: Vec<String> = job
         .toolpaths
         .iter()
-        .filter(|t| matches!(t.kind, carvepath_engine::job::Kind::RotaryRelief(_)) || status(&job, t, &st, &mut seen) == CHANGED)
+        .filter(|t| {
+            matches!(t.kind, carvepath_engine::job::Kind::RotaryRelief(_))
+                || status(&job, t, &st, &mut seen) == CHANGED
+                // No fingerprint to say it changed, but its picks can't be trusted: list it as failed.
+                || (!job.sources.contains_key(&t.name) && check_legacy_picks(&job, t).is_err())
+        })
         .map(|t| t.name.clone())
         .collect();
     let (mut redrawn, mut failed, mut left) = (Vec::new(), Vec::new(), Vec::new());
@@ -406,12 +413,67 @@ pub fn edit(p: &Value) -> Result<Value, PluginError> {
     // Reopened in the job's units now: a form filled in inches reopens in mm after the Job Setup
     // changed to mm, the same cut in either.
     let mut params = params.clone();
+    // Picks that no longer say which shapes to cut are cleared, so the form opens to pick them
+    // again; Redraw and export keep refusing the toolpath until then.
+    let stale = check_legacy_picks(&job, t).and_then(|()| refresh_profile_selection(t, &mut params)).err().map(|e| {
+        clear_profile_picks(&mut params);
+        crate::error_text(&e)
+    });
     refresh_boundary_selection(t, &mut params)?;
     let units = crate::read_setup()?.job.map_or(setup::JobUnits::Mm, |j| j.units);
     crate::form::in_units(entry, &mut params, units);
     forms::open(entry, &params.to_string())?;
     refresh()?;
-    Ok(json!({ "editing": name, "entry": entry }))
+    let mut reply = json!({ "editing": name, "entry": entry });
+    if let Some(why) = stale {
+        reply["note"] = json!(format!("its picked shapes were cleared, pick them again: {why}"));
+    }
+    Ok(reply)
+}
+
+/// Refuses a toolpath picked by an earlier build whose sketch or setup changed since (see
+/// `carvepath_engine::job::check_legacy_picks`), naming it.
+fn check_legacy_picks(job: &carvepath_engine::job::Job, t: &carvepath_engine::job::ToolpathDef) -> Result<(), PluginError> {
+    if !t.legacy_picks() {
+        return Ok(());
+    }
+    let st = crate::read_setup()?;
+    carvepath_engine::job::check_legacy_picks(job, t, &st, &mut Default::default(), crate::engine_run).map_err(|e| crate::bad("profiles", e.0))
+}
+
+/// Leave the form's closed-profile picks out (picked curves stay).
+fn clear_profile_picks(params: &mut Value) {
+    if let Some(picks) = params["profiles"].as_array_mut() {
+        picks.retain(|p| p.get("index").is_none());
+    }
+}
+
+/// Update the form's picks to the profiles the toolpath cuts now before Edit or Redraw: every
+/// profile of a followed text or sketch, or some picked profiles where they are now. A pick that
+/// can no longer be told apart is refused, naming the toolpath, rather than cut as other shapes.
+fn refresh_profile_selection(t: &carvepath_engine::job::ToolpathDef, params: &mut Value) -> Result<(), PluginError> {
+    if t.follow.is_none() && t.picked_from.is_none() {
+        return Ok(());
+    }
+    let Some(first) = params["profiles"].as_array().and_then(|a| a.iter().find(|p| p.get("index").is_some())).cloned() else {
+        return Err(crate::bad("profiles", format!("{}: the saved selection is incomplete: edit the toolpath and pick again", t.name)));
+    };
+    let inspected = crate::run("sketch.inspect", json!({ "sketch": t.sketch }))?;
+    let sketch = carvepath_engine::parse_sketch(&inspected.to_string()).map_err(|e| crate::bad("profiles", e.0))?;
+    let indices = t.profile_indices(&sketch).map_err(|e| crate::bad("profiles", e.0))?;
+    let curves =
+        params["profiles"].as_array().map(|a| a.iter().filter(|p| p.get("index").is_none()).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let mut picks: Vec<Value> = indices
+        .into_iter()
+        .map(|index| {
+            let mut pick = first.clone();
+            pick["index"] = json!(index);
+            pick
+        })
+        .collect();
+    picks.extend(curves);
+    params["profiles"] = Value::Array(picks);
+    Ok(())
 }
 
 /// Update stored form picks to the selected shapes' current profile indices before Edit or
@@ -433,4 +495,21 @@ fn refresh_boundary_selection(t: &carvepath_engine::job::ToolpathDef, params: &m
         pick["index"] = json!(index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn clearing_stale_picks_keeps_picked_curves() {
+        let mut params = json!({"profiles": [
+            {"type": "profile", "sketch": "Text", "index": 0},
+            {"type": "sketch_curve", "sketch": "Text", "id": "l1"},
+            {"type": "profile", "sketch": "Text", "index": 1}
+        ], "name": "Letters"});
+        super::clear_profile_picks(&mut params);
+        assert_eq!(params["profiles"], json!([{"type": "sketch_curve", "sketch": "Text", "id": "l1"}]));
+        assert_eq!(params["name"], "Letters");
+    }
 }

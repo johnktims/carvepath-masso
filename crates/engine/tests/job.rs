@@ -14,6 +14,8 @@ fn job_round_trips_through_json_and_computes() {
         name: "Letters".into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -24,6 +26,8 @@ fn job_round_trips_through_json_and_computes() {
         name: job.fresh_name("Profile"),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -33,6 +37,8 @@ fn job_round_trips_through_json_and_computes() {
         name: "Inlay".into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -82,6 +88,8 @@ fn list_editing() {
             name: n.into(),
             sketch: "S".into(),
             profiles: Vec::new(),
+            follow: None,
+            picked_from: None,
             curves: Vec::new(),
             drawn: None,
             form: None,
@@ -104,6 +112,8 @@ fn deleting_a_drawing_deletes_its_toolpath() {
             name: n.into(),
             sketch: "S".into(),
             profiles: Vec::new(),
+            follow: None,
+            picked_from: None,
             curves: Vec::new(),
             drawn,
             form: None,
@@ -125,6 +135,8 @@ fn to_machine_needs_an_xy_plane() {
         name: "P".into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -147,6 +159,8 @@ fn an_inlay_cutting_both_parts_puts_the_plug_beside_the_pocket() {
         name: "Inlay".into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -260,6 +274,8 @@ fn inlay_plug_needs_a_clearing_tool_and_then_clears_its_background() {
         name: "Plug".into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -322,6 +338,8 @@ fn picked_profiles_pocket_only_those() {
         name: "Pocket".into(),
         sketch: "Lettering".into(),
         profiles,
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -368,6 +386,8 @@ fn an_outside_profile_of_a_picked_square_runs_outside_it() {
         name: "Square".into(),
         sketch: "Sketch1".into(),
         profiles: vec![1],
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -411,6 +431,8 @@ fn each_toolpath_keeps_its_time_until_it_goes() {
         name: name.into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: Some(true),
         form: None,
@@ -466,6 +488,8 @@ fn a_toolpath_is_out_of_date_when_its_sketch_body_or_setup_changes() {
         name: "Profile 1".into(),
         sketch: "Part".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: Some(true),
         form: None,
@@ -551,6 +575,8 @@ fn rotary_metadata_requires_a_rotary_reader_and_setup() {
         name: "Ring".into(),
         sketch: "Sketch".into(),
         profiles: vec![3],
+        follow: None,
+        picked_from: None,
         curves: vec![],
         drawn: Some(false),
         form: Some(json!({"entry":"profile"})),
@@ -597,6 +623,8 @@ fn a_cylinder_along_y_has_its_own_tag_that_x_only_and_planar_readers_refuse() {
         name: "Band".into(),
         sketch: "Sketch".into(),
         profiles: vec![0],
+        follow: None,
+        picked_from: None,
         curves: vec![],
         drawn: Some(false),
         form: None,
@@ -661,6 +689,8 @@ fn a_y_list_whose_setup_an_older_build_dropped_is_recoverable_only_as_y() {
             name: name.into(),
             sketch: "Sketch".into(),
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             drawn: Some(false),
             form: None,
@@ -743,6 +773,8 @@ fn an_x_list_whose_diameter_an_older_build_dropped_is_recoverable_only_as_x() {
             name: name.into(),
             sketch: "Sketch".into(),
             profiles: vec![0],
+            follow: None,
+            picked_from: None,
             curves: vec![],
             drawn: Some(false),
             form: None,
@@ -837,6 +869,8 @@ fn inlay_def(name: &str, inlay: InlayParams, params: Params, v_tool: Tool, clear
         name: name.into(),
         sketch: "Lettering".into(),
         profiles: Vec::new(),
+        follow: None,
+        picked_from: None,
         curves: Vec::new(),
         drawn: None,
         form: None,
@@ -1047,8 +1081,17 @@ fn a_vcarve_takes_a_library_clearing_tool_and_refuses_others() {
     // Its clearing is cut by the library tool in layers no deeper than its pass depth, the first
     // starting at the surface.
     let sketch = panel();
-    let def =
-        ToolpathDef { name: "Deep".into(), sketch: sketch.name.clone(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind };
+    let def = ToolpathDef {
+        follow: None,
+        picked_from: None,
+        name: "Deep".into(),
+        sketch: sketch.name.clone(),
+        profiles: Vec::new(),
+        curves: Vec::new(),
+        drawn: None,
+        form: None,
+        kind,
+    };
     let ops = compute(&def, &sketch).unwrap();
     assert_eq!(ops.iter().map(|o| o.tool.number).collect::<Vec<_>>(), vec![Some(2), v.number], "clearing first, then the V-bit");
     let (mut levels, starts) = clearing_levels(&ops, "Deep");
@@ -1092,7 +1135,17 @@ fn a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for() 
         let params = Params { bit_angle_deg: 90.0, max_depth: 5.0, stepdown, ..Params::default() };
         let mut kind = Kind::Vcarve { params, v_tool: v.clone(), clear_tool: None };
         kind.use_library_clear_tool(&soft).unwrap();
-        ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind }
+        ToolpathDef {
+            follow: None,
+            picked_from: None,
+            name: "Panel".into(),
+            sketch: "Panel".into(),
+            profiles: Vec::new(),
+            curves: Vec::new(),
+            drawn: None,
+            form: None,
+            kind,
+        }
     };
     let sketch = panel();
     let layers = |def: &ToolpathDef, material: &str| {
@@ -1121,7 +1174,17 @@ fn panel_vcarve(v: Tool, clear: &Tool, stepdown: f64) -> ToolpathDef {
     let params = Params { bit_angle_deg: 90.0, max_depth: 5.0, stepdown, ..Params::default() };
     let mut kind = Kind::Vcarve { params, v_tool: v, clear_tool: None };
     kind.use_library_clear_tool(clear).unwrap();
-    ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind }
+    ToolpathDef {
+        follow: None,
+        picked_from: None,
+        name: "Panel".into(),
+        sketch: "Panel".into(),
+        profiles: Vec::new(),
+        curves: Vec::new(),
+        drawn: None,
+        form: None,
+        kind,
+    }
 }
 
 /// The clearing operation's tool and its layers, top down, as exported for `setup`.
@@ -1287,8 +1350,10 @@ fn a_separate_pocket_and_plug_must_still_fit_each_other() {
         Some(c.clone()),
         InlayPart::Male,
     );
-    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), plug.clone()]).is_ok());
-    let e = inlay_pairs_match(&[pocket(4.0, 3.8), plug.clone()]).unwrap_err().0;
+    let board = sign("SHOP");
+    let by = |d: &ToolpathDef| d.shapes(&board);
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), plug.clone()], by).is_ok());
+    let e = inlay_pairs_match(&[pocket(4.0, 3.8), plug.clone()], by).unwrap_err().0;
     assert!(e.starts_with("Pocket (pocket) and Plug (plug)") && e.contains("4 mm") && e.contains("3 mm"), "{e}");
     let other_bit = inlay_def(
         "Plug",
@@ -1298,10 +1363,202 @@ fn a_separate_pocket_and_plug_must_still_fit_each_other() {
         Some(c),
         InlayPart::Male,
     );
-    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), other_bit]).unwrap_err().0.contains("90 deg"));
+    assert!(inlay_pairs_match(&[pocket(3.0, 2.8), other_bit], by).unwrap_err().0.contains("90 deg"));
     // Other shapes of the same sketch are another inlay.
-    let elsewhere = ToolpathDef { profiles: vec![1], ..plug };
-    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere]).is_ok());
+    let elsewhere = ToolpathDef { profiles: vec![1], follow: None, picked_from: None, ..plug.clone() };
+    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere.clone()], by).is_ok());
+    // Where the picks can't be resolved, parts in one sketch are taken to cut the same shapes.
+    assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere], |_| None).is_err());
+    // A pocket replaced by this build (following the text) and a plug saved by an earlier one
+    // (index 1) cut the same letter: still checked against each other.
+    let letter = sign("I");
+    let mut followed = ToolpathDef { profiles: vec![1], ..pocket(4.0, 3.8) };
+    followed.keep_picks(&letter).unwrap();
+    assert_eq!(followed.follow, Some(Follow::Text { link: "j1".into() }));
+    let legacy = ToolpathDef { profiles: vec![1], ..plug };
+    let e = inlay_pairs_match(&[followed.clone(), legacy.clone()], |d| d.shapes(&letter)).unwrap_err().0;
+    assert!(e.contains("no longer fit"), "{e}");
+    let matching = ToolpathDef { profiles: vec![1], ..pocket(3.0, 2.8) };
+    assert!(inlay_pairs_match(&[matching, legacy], |d| d.shapes(&letter)).is_ok());
+}
+
+/// A board outline (drawn) with a text of 25 mm "letters" (squares made by the text link `j1`)
+/// spelling `words`, one square per letter.
+fn sign(words: &str) -> carvepath_engine::Sketch {
+    let line = |id: &str, a: [f64; 2], b: [f64; 2], link: Option<&str>| {
+        let link = link.map_or("null".to_string(), |l| format!("\"{l}\""));
+        format!(r#"{{"id":"{id}","type":"line","start_at":[{},{}],"end_at":[{},{}],"link":{link}}}"#, a[0], a[1], b[0], b[1])
+    };
+    let rect = |p: &str, x0: f64, y0: f64, x1: f64, y1: f64, link: Option<&str>| {
+        vec![
+            line(&format!("{p}1"), [x0, y0], [x1, y0], link),
+            line(&format!("{p}2"), [x1, y0], [x1, y1], link),
+            line(&format!("{p}3"), [x1, y1], [x0, y1], link),
+            line(&format!("{p}4"), [x0, y1], [x0, y0], link),
+        ]
+    };
+    let mut curves = rect("b", 0.0, 0.0, 400.0, 250.0, None);
+    let ids = |p: &str| format!(r#"["{p}1","{p}2","{p}3","{p}4"]"#);
+    let mut holes = Vec::new();
+    let mut profiles = Vec::new();
+    for i in 0..words.len() {
+        let x = 25.0 + 40.0 * i as f64;
+        curves.extend(rect(&format!("t{i}_"), x, 25.0, x + 25.0, 50.0, Some("j1")));
+        holes.push(ids(&format!("t{i}_")));
+        profiles.push(format!(r#"{{"index":{},"curves":{},"holes":[]}}"#, i + 1, ids(&format!("t{i}_"))));
+    }
+    let json = format!(
+        r#"{{"name":"Sign","curves":[{}],"profiles":[{{"index":0,"curves":{},"holes":[{}]}},{}],
+            "links":[{{"id":"j1","kind":"text","source":{{"type":"text","text":"{words}"}}}}]}}"#,
+        curves.join(","),
+        ids("b"),
+        holes.join(","),
+        profiles.join(",")
+    );
+    parse_sketch(&json).unwrap()
+}
+
+fn sign_pocket(profiles: Vec<usize>) -> ToolpathDef {
+    let em = Tool { diameter: 3.0, pass_depth: 1.0, ..Tool::default() };
+    ToolpathDef {
+        name: "Letters".into(),
+        sketch: "Sign".into(),
+        profiles,
+        follow: None,
+        picked_from: None,
+        curves: Vec::new(),
+        drawn: None,
+        form: None,
+        kind: Kind::Pocket(PocketParams { tool: em, depth: 1.0, ..PocketParams::default() }),
+    }
+}
+
+fn x_extent(ops: &[Operation]) -> (f64, f64) {
+    let xs = || ops.iter().flat_map(|o| o.passes.iter()).flat_map(|p| p.moves.iter().map(|m| m.to[0]));
+    (xs().fold(f64::MAX, f64::min), xs().fold(f64::MIN, f64::max))
+}
+
+#[test]
+fn every_letter_of_a_text_follows_its_words() {
+    let shop = sign("SHOP");
+    let mut def = sign_pocket(vec![1, 2, 3, 4]);
+    def.keep_picks(&shop).unwrap();
+    assert_eq!(def.follow, Some(Follow::Text { link: "j1".into() }));
+    assert!(def.profiles.is_empty() && def.picked_from.is_none());
+    // Edited to more and to fewer letters: the whole new word, as a fresh pick of all of it.
+    for words in ["WORKSHOP", "SHED", "IT"] {
+        let edited = sign(words);
+        let all: Vec<usize> = (1..=words.len()).collect();
+        assert_eq!(def.profile_indices(&edited).unwrap(), all);
+        let mut fresh = sign_pocket(all.clone());
+        fresh.keep_picks(&edited).unwrap();
+        assert_eq!(fresh.follow, def.follow);
+        let (a, b) = (compute(&def, &edited).unwrap(), compute(&sign_pocket(all), &edited).unwrap());
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{words}");
+        let (_, max) = x_extent(&a);
+        assert!((max - (25.0 + 40.0 * (words.len() - 1) as f64 + 25.0)).abs() < 2.0, "{words}: {max}");
+    }
+}
+
+#[test]
+fn every_profile_of_a_sketch_follows_the_sketch() {
+    let mut def = sign_pocket(vec![0, 1, 2, 3, 4]);
+    def.keep_picks(&sign("SHOP")).unwrap();
+    assert_eq!(def.follow, Some(Follow::Sketch));
+    assert_eq!(def.profile_indices(&sign("WORKSHOP")).unwrap(), (0..=8).collect::<Vec<_>>());
+}
+
+#[test]
+fn some_letters_are_refused_once_the_text_changes() {
+    let shop = sign("SHOP");
+    let mut def = sign_pocket(vec![1, 2]);
+    def.keep_picks(&shop).unwrap();
+    assert!(def.follow.is_none());
+    assert_eq!(def.picked_from.as_ref().unwrap().count, 5);
+    assert_eq!(def.profile_indices(&shop).unwrap(), vec![1, 2]);
+    for words in ["WORKSHOP", "SHED", "IT", "STOP"] {
+        let e = compute(&def, &sign(words)).unwrap_err();
+        assert!(e.0.starts_with("Letters: ") && e.0.contains("pick again"), "{words}: {}", e.0);
+    }
+    // A drawn shape picked alone keeps working while the sketch's profiles stay the same.
+    let mut board = sign_pocket(vec![0]);
+    board.keep_picks(&shop).unwrap();
+    assert!(board.picked_from.as_ref().unwrap().texts.is_empty());
+    assert_eq!(board.profile_indices(&shop).unwrap(), vec![0]);
+}
+
+#[test]
+fn a_followed_pick_is_saved_where_older_readers_refuse_it() {
+    use serde_json::json;
+    let setup = carvepath_engine::setup::Setup::default();
+    let mut job = Job::default();
+    let mut def = sign_pocket(vec![1, 2, 3, 4]);
+    def.keep_picks(&sign("SHOP")).unwrap();
+    job.upsert(def);
+    let saved = job.metadata_value(&setup);
+    assert_eq!(saved["toolpaths"][0]["profiles"], json!({"follow": "text", "link": "j1"}));
+    assert!(saved["toolpaths"][0].get("follow").is_none());
+    // An older reader expects profile indices there and refuses the whole list.
+    assert!(serde_json::from_value::<Job>(saved.clone()).is_err());
+    let (read, _) = Job::from_metadata(&json!({ METADATA_KEY: saved })).unwrap();
+    assert_eq!(read.toolpaths[0].follow, Some(Follow::Text { link: "j1".into() }));
+    assert_eq!(read.metadata_value(&setup), saved);
+    // Picks of some profiles keep their indices with what they were, also where older readers
+    // refuse them: an older exporter would cut other letters of an edited text.
+    let mut job = Job::default();
+    let mut def = sign_pocket(vec![1, 2]);
+    def.keep_picks(&sign("SHOP")).unwrap();
+    job.upsert(def.clone());
+    let saved = job.metadata_value(&setup);
+    let picks = &saved["toolpaths"][0]["profiles"];
+    assert_eq!((&picks["indices"], &picks["count"], &picks["texts"]), (&json!([1, 2]), &json!(5), &json!({"j1": "SHOP"})));
+    assert!(saved["toolpaths"][0].get("picked_from").is_none());
+    assert!(serde_json::from_value::<Job>(saved.clone()).is_err());
+    let (read, _) = Job::from_metadata(&json!({ METADATA_KEY: saved })).unwrap();
+    assert_eq!((&read.toolpaths[0].profiles, &read.toolpaths[0].picked_from), (&def.profiles, &def.picked_from));
+    assert_eq!(read.metadata_value(&setup), saved);
+    // A pick saved before any of this keeps its indices and wire format.
+    let legacy = json!({"version":1,"toolpaths":[{"name":"Letters","sketch":"Sign","profiles":[1,2],"type":"profile"}]});
+    let (read, _) = Job::from_metadata(&json!({ METADATA_KEY: legacy })).unwrap();
+    assert!(read.toolpaths[0].follow.is_none() && read.toolpaths[0].picked_from.is_none());
+    assert_eq!(read.toolpaths[0].profile_indices(&sign("WORKSHOP")).unwrap(), vec![1, 2]);
+    let saved = serde_json::to_value(&read.toolpaths[0]).unwrap();
+    assert!(saved.get("follow").is_none() && saved.get("picked_from").is_none());
+    assert_eq!(saved["profiles"], json!([1, 2]));
+}
+
+#[test]
+fn picks_of_an_earlier_build_are_refused_once_they_cannot_be_trusted() {
+    use serde_json::json;
+    let setup = carvepath_engine::setup::Setup::default();
+    let square = |link: &str| {
+        json!({"name": "Sign", "curves": [
+            {"id": "a", "type": "line", "start_at": [0, 0], "end_at": [10, 0], "link": link},
+            {"id": "b", "type": "line", "start_at": [10, 0], "end_at": [10, 10], "link": link},
+            {"id": "c", "type": "line", "start_at": [10, 10], "end_at": [0, 10], "link": link},
+            {"id": "d", "type": "line", "start_at": [0, 10], "end_at": [0, 0], "link": link}],
+            "profiles": [{"index": 0, "curves": ["a", "b", "c", "d"], "holes": []}],
+            "links": if link.is_empty() { json!([]) } else { json!([{"id": link, "kind": "text", "source": {"text": "O"}}]) }})
+    };
+    let mut job = Job::default();
+    job.upsert(sign_pocket(vec![0]));
+    let def = job.toolpaths[0].clone();
+    assert!(def.legacy_picks());
+    let check = |job: &Job, sketch: serde_json::Value| check_legacy_picks(job, &def, &setup, &mut Default::default(), move |_, _| Ok(sketch.clone()));
+    // No fingerprint: refused in a sketch holding text, left as it is in one without.
+    let e = check(&job, square("j1")).unwrap_err().0;
+    assert!(e.starts_with("Letters: ") && e.contains("pick them again"), "{e}");
+    assert!(check(&job, square("")).is_ok());
+    // A fingerprint: fine while it matches, refused once it doesn't.
+    let now = sources_fingerprint(&def, &setup, &mut Default::default(), |_, _| Ok(square("j1"))).unwrap();
+    job.sources.insert("Letters".into(), now);
+    assert!(check(&job, square("j1")).is_ok());
+    job.sources.insert("Letters".into(), "0".repeat(16));
+    assert!(check(&job, square("j1")).unwrap_err().0.contains("has changed since"));
+    // Picks of this build know their shapes and aren't checked this way.
+    let mut picked = sign_pocket(vec![0]);
+    picked.keep_picks(&sign("O")).unwrap();
+    assert!(!picked.legacy_picks());
 }
 
 #[test]
