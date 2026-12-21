@@ -648,6 +648,105 @@ fn chamfer_inside_a_hole_goes_into_the_hole() {
     }
 }
 
+// ---------------------------------------------------------- V-bit passes ----
+
+fn v_bit_passes(regions: &[Region], p: &Params) -> Vec<Vec<[f64; 3]>> {
+    let tp = carvepath_engine::vcarve_regions(regions, p).unwrap();
+    let v = Tool { kind: ToolKind::VBit, angle_deg: p.bit_angle_deg, ..Tool::default() };
+    let ops = vcarve_operations(&tp, p, &v, None, "V");
+    ops.last().unwrap().passes.iter().map(|q| q.moves.iter().map(|m| m.to).collect()).collect()
+}
+
+/// The deepest z the path `pass` reaches at `q` (on it, to 1e-6), if it passes there.
+fn path_z(pass: &[[f64; 3]], q: [f64; 3]) -> Option<f64> {
+    pass.windows(2)
+        .filter_map(|w| {
+            let (a, b) = (w[0], w[1]);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l2 = dx * dx + dy * dy;
+            let t = if l2 == 0.0 { 0.0 } else { (((q[0] - a[0]) * dx + (q[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
+            let d = (a[0] + t * dx - q[0]).hypot(a[1] + t * dy - q[1]);
+            (d < 1e-6).then(|| a[2] + t * (b[2] - a[2]))
+        })
+        .reduce(f64::min)
+}
+
+#[test]
+fn a_deep_v_carve_is_cut_in_levels_of_the_pass_depth_then_as_before() {
+    // 100 x 60 rectangle, 90 degree V-bit, 5 deep: flat-capped at 5 along its middle.
+    let region = vec![Region { outer: rect(40.0, 40.0, 140.0, 100.0), holes: vec![] }];
+    let single = Params { bit_angle_deg: 90.0, max_depth: 5.0, ..Params::default() };
+    let before = v_bit_passes(&region, &single);
+    let after = v_bit_passes(&region, &Params { v_pass_depth: 2.0, ..single });
+    assert!(after.len() > before.len());
+    let (levels, last) = after.split_at(after.len() - before.len());
+    assert_eq!(last, &before[..], "the last pass is the single pass as it was");
+    // Each earlier pass is the final path lifted to Z-2 or Z-4, never deeper than either.
+    let mut flat = std::collections::BTreeSet::new();
+    for pass in levels {
+        let low = pass.iter().map(|q| q[2]).fold(0.0, f64::min);
+        assert!((low + 2.0).abs() < 1e-9 || (low + 4.0).abs() < 1e-9, "a level at {low}");
+        flat.insert((low * 1000.0).round() as i64);
+        for q in pass {
+            let z = before.iter().filter_map(|b| path_z(b, *q)).reduce(f64::min).expect("on the final path");
+            assert!((q[2] - z.max(low)).abs() < 1e-6, "{q:?}: the final path at {z} lifted to {low}");
+        }
+    }
+    assert_eq!(flat.into_iter().collect::<Vec<_>>(), vec![-4000, -2000]);
+    // Level Z-4 only where Z-2 was already cut deeper than the surface: it starts at Z-2.
+    for pass in levels.iter().filter(|p| p.iter().any(|q| (q[2] + 4.0).abs() < 1e-9)) {
+        for end in [pass[0], pass[pass.len() - 1]] {
+            assert!(end[2] <= -2.0 + 1e-9, "a Z-4 stretch starts at {end:?}, above Z-2");
+        }
+    }
+}
+
+#[test]
+fn no_pass_depth_or_a_shallow_carve_keeps_the_single_pass() {
+    let region = vec![Region { outer: rect(40.0, 40.0, 140.0, 100.0), holes: vec![] }];
+    let single = Params { bit_angle_deg: 90.0, max_depth: 5.0, ..Params::default() };
+    let before = v_bit_passes(&region, &single);
+    assert_eq!(v_bit_passes(&region, &Params { v_pass_depth: 5.0, ..single }), before);
+    assert_eq!(v_bit_passes(&region, &Params { v_pass_depth: 6.0, ..single }), before);
+    assert!(v_levels(&[vec![[0.0, 0.0, 0.0], [1.0, 0.0, -3.0]]], 0.0, 0.005).is_empty());
+    assert!(carvepath_engine::validate(&Params { v_pass_depth: -1.0, ..single }).is_err());
+    assert!(carvepath_engine::validate(&Params { v_pass_depth: f64::NAN, ..single }).is_err());
+}
+
+#[test]
+fn a_level_follows_a_ramp_down_and_back_up() {
+    // Down from the surface to 5 and back up: lifted to 2, then to 4 only where deeper than 2.
+    let pass = vec![[0.0, 0.0, 0.0], [5.0, 0.0, -5.0], [10.0, 0.0, 0.0]];
+    let l = v_levels(&[pass], 2.0, 1e-9);
+    assert_eq!(l.len(), 2);
+    let close = |a: &[[f64; 3]], b: &[[f64; 3]]| a.len() == b.len() && a.iter().zip(b).all(|(p, q)| (0..3).all(|i| (p[i] - q[i]).abs() < 1e-9));
+    assert!(close(&l[0], &[[0.0, 0.0, 0.0], [2.0, 0.0, -2.0], [8.0, 0.0, -2.0], [10.0, 0.0, 0.0]]), "{:?}", l[0]);
+    assert!(close(&l[1], &[[2.0, 0.0, -2.0], [4.0, 0.0, -4.0], [6.0, 0.0, -4.0], [8.0, 0.0, -2.0]]), "{:?}", l[1]);
+}
+
+#[test]
+fn an_inlay_cuts_its_v_bit_in_levels_and_ends_as_before() {
+    let regions = ob();
+    let ip = InlayParams { pocket_depth: 3.0, start_depth: 1.5, male_depth: 3.0, margin: 4.0 };
+    let base = Params { bit_angle_deg: 60.0, flat_tool_diameter: 3.0, ..Params::default() };
+    let v = Tool { kind: ToolKind::VBit, angle_deg: 60.0, ..Tool::default() };
+    let ct = end_mill(3.0);
+    let (f0, m0) = inlay(&regions, &ip, &base, &v, Some(&ct)).unwrap();
+    let (f1, m1) = inlay(&regions, &ip, &Params { v_pass_depth: 1.5, ..base }, &v, Some(&ct)).unwrap();
+    for (before, after) in [(&f0, &f1), (&m0, &m1)] {
+        assert_eq!(before.len(), after.len());
+        for (b, a) in before.iter().zip(after) {
+            let (bp, ap) = (pts(b), pts(a));
+            if b.tool.kind == ToolKind::EndMill {
+                assert_eq!(bp, ap, "the clearing is unchanged");
+                continue;
+            }
+            assert!(ap.len() > bp.len() && ap.ends_with(&bp), "{}: levels, then the V-bit's passes as before", a.name);
+            assert!(a.deepest() == b.deepest());
+        }
+    }
+}
+
 // ------------------------------------------------------------------ inlay ----
 
 #[test]

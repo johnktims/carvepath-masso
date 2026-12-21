@@ -633,6 +633,13 @@
             "bit_angle_deg": {
               "$ref": "#/$defs/bit_angle_deg"
             },
+            "pass_depth": {
+              "type": "number",
+              "default": 0,
+              "description": "Deepest the V-bit cuts in one pass: a deeper carve is cut in passes this far apart, the last one at full depth (0: full depth in one pass; the Tool Database V-bit's pass depth when one is picked)",
+              "x-solidcraft-unit-from": "units",
+              "title": "V-bit pass depth"
+            },
             "feed": {
               "$ref": "#/$defs/feed"
             },
@@ -1221,6 +1228,13 @@
             },
             "bit_angle_deg": {
               "$ref": "#/$defs/bit_angle_deg"
+            },
+            "pass_depth": {
+              "type": "number",
+              "default": 0,
+              "description": "Deepest the V-bit cuts in one pass: a deeper carve is cut in passes this far apart, the last one at full depth (0: full depth in one pass; the Tool Database V-bit's pass depth when one is picked)",
+              "x-solidcraft-unit-from": "units",
+              "title": "V-bit pass depth"
             },
             "feed": {
               "$ref": "#/$defs/feed"

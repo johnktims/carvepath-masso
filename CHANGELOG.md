@@ -6,6 +6,13 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: a V-carve deeper than its V-bit's pass depth is cut in passes. Each earlier pass follows
+  the final path lifted to the next level (pass depth, twice it, and so on), only where that
+  level reaches new material, so no move cuts more than the pass depth of new depth. The last
+  pass is the same as before. The pass depth is the new **V-bit pass depth** field under
+  Customizable Tool Settings, filled from the Tool Database V-bit. The same applies to the
+  V-bit's part of V-carve inlay pockets and plugs. 0 keeps the single pass, and saved designs
+  export the same G-code. The time estimate includes the added passes.
 - Added: V-carve takes a **Clearing tool** from the Tool Database, as V-carve inlay does. A
   numbered end mill is changed to by its T number (no load-by-hand pause), runs at its own speed
   and feeds and clears in layers no deeper than its pass depth for the job's material and machine,

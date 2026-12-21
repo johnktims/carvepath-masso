@@ -317,6 +317,7 @@ fn vcarve_params(p: &Value) -> Result<Params, PluginError> {
         floor_ridge: num(p, "floor_ridge", d.floor_ridge)?,
         ramp_angle_deg: num(p, "ramp_angle_deg", d.ramp_angle_deg)?,
         rpm: num(p, "rpm", d.rpm)?,
+        v_pass_depth: num(p, "pass_depth", d.v_pass_depth)?,
         ..d
     })
 }
