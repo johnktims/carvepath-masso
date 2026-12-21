@@ -166,6 +166,13 @@ pub struct Stats {
     pub clamped_points: usize,
     pub clearing_passes: usize,
     pub clearing_length_mm: f64,
+    /// Shapes with a flat floor to clear that the end mill does not fit in.
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub uncleared: usize,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug)]
@@ -765,6 +772,9 @@ pub(crate) fn vcarve_regions_with(regions: &[Region], params: &Params, exact: Ex
             if !floor.is_empty() {
                 let loops = clearing::pocket(&region.outer, &region.holes, w, r, params.stepover * params.flat_tool_diameter, params.step);
                 pocketed = !loops.is_empty();
+                if !pocketed {
+                    stats.uncleared += 1;
+                }
                 let layers = if params.stepdown > 0.0 { (params.max_depth / params.stepdown).ceil().max(1.0) as usize } else { 1 };
                 for k in 1..=layers {
                     let z = -params.max_depth * k as f64 / layers as f64;
