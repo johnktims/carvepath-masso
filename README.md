@@ -132,16 +132,34 @@ The **Tool Database** panel then shows that database. It stays hidden until one 
 
 - **The tool list**, in groups (End Mills, Ball Nose, Tapered Ball Nose, V-Bits, Engraving,
   Drills), with each tool's number and diameter. Click a group to fold it. **Find** narrows the
-  list as you type: every word must appear in a tool's name, notes, group, type or number
-  (`1/4" compression`, `T5`).
+  list as you type: every word must appear in a tool's name, notes, group, type, number,
+  manufacturer or part number (`1/4" compression`, `T5`). It forgives what a person types:
+  - spaces and punctuation don't matter (`endmill`, `vbit`, `46202` for 46-202);
+  - a slip in a word of five letters or more is fine (`compresion`);
+  - sizes find tools of that diameter in either unit: `6mm`, `1/4"`, `0.25 in`, `1 1/4in`; a
+    plain number (`6`, `1/4`) is a diameter in the tool's own units;
+  - `T5` (or `#5`) is the tool numbered 5, not T50 to T59.
+
+  When Find and the filters leave one tool, it becomes the picked tool, so typing `T5` is enough
+  to edit, copy or cut with it.
+- **Filters** under Find: **Type**, **Manufacturer** (a tool without one matches when its name or
+  notes name the maker), **Diameter** (a size, a range such as `3-8mm` or `1/8 to 1/2 in`, or a
+  bound such as `<1/4in`; a plain number is in the job's units) and **Pinned only**. **Showing**
+  says how many tools are listed, or why none are.
+- **Pinned** tools: switch on **Pinned** beside the picked tool (or in Edit Tool) to pin it. Pinned
+  tools head the list in a ★ Pinned group and the toolpath forms' Tool dropdowns, starred. Pins
+  are yours, kept per tool database, and follow a tool through edits and renumbering; a copy
+  starts unpinned.
 - **New tool**, **Edit**, **Copy** and **Delete**. New tools and copies take the next free tool
-  number. Delete moves a tool to *Deleted tools*; deleting it from there removes it for good.
+  number; a copy keeps the original's geometry, cutting data, manufacturer and part number. Delete
+  moves a tool to *Deleted tools*; deleting it from there removes it for good.
 - **Material** and **Machine**: which cutting data the toolpath forms use. Type a new name to add
   one; the choice is kept in the design.
 
 **Edit** (or double-clicking a tool) opens the **Edit Tool** dialog:
 
-- **Tool**: name, type, units, group (type a new group name to start a group) and tool number.
+- **Tool**: name, type, units, group (type a new group name to start a group), tool number,
+  notes, manufacturer and part number, and whether it's pinned.
   Each tool's sizes and feeds are shown and typed in its own units: millimetres or inches (a
   tool named "1/4 in ..." starts in inches). Type decimals or fractions, with a unit to override
   the tool's: `0.25`, `1/4`, `1 1/4`, `1/4"`, `6mm`.

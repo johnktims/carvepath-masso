@@ -31,6 +31,20 @@ from this repository and released together.
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the
   Job Setup's flip, from any datum and Z zero. Side 1 is the default, and existing toolpaths and
   their G-code are unchanged.
+- Added: the Tool Database's **Find** forgives spacing, punctuation and a slip in a longer word,
+  finds sizes in either unit (`6mm`, `1/4"`, `0.25 in`), and matches a tool's new **Manufacturer**
+  and **Part number** (set in Edit Tool). Everything it found before it still finds, except that
+  `T5` now finds only T5, not T50 to T59. When one tool is left, it becomes the picked tool.
+- Added: **Type**, **Manufacturer**, **Diameter** (sizes, ranges and bounds in mm or inches) and
+  **Pinned only** filters in the Tool Database panel, with a count of the tools shown.
+- Added: **pinned** tools, per user and per database: they head the Tool Database list and the
+  toolpath forms' Tool dropdowns.
+- Fixed: Edit Tool run from a script with only some fields no longer rewrites an inch tool's sizes
+  and feeds as if typed in inches from millimetre values, and switching **Air assist** in Edit Tool
+  is saved.
+- Changed: a tool database too big for the design to keep a copy of (64 KiB) is refused with a
+  message that says so and to split it, instead of SolidCraft's metadata error.
+
 - Added: side 2 is refused before anything is saved or exported on a single-sided job or one
   without a Job Setup, on a wrapped job, for an image relief, and for a body whose underside is
   flat. A design with a side 2 3D toolpath tags its toolpath list, so earlier builds refuse it

@@ -17,9 +17,11 @@
       "widget": {
        "group": [
         1,
+        5,
         2,
         3,
-        4
+        4,
+        6
        ]
       }
      },
@@ -81,6 +83,83 @@
           "key": "text",
           "label": "Find",
           "kind": "text",
+          "choices": [],
+          "on_change": "tool-database"
+         }
+        ]
+       }
+      }
+     },
+     {
+      "widget": {
+       "form": {
+        "bind": "/filter",
+        "fields": [
+         {
+          "key": "type",
+          "label": "Type",
+          "kind": "choice",
+          "choices": [
+           "Any type",
+           "End mill",
+           "Ball nose",
+           "Bull nose",
+           "Tapered ball nose",
+           "V-bit",
+           "Drill",
+           "Thread mill",
+           "Laser"
+          ],
+          "on_change": "tool-database"
+         },
+         {
+          "key": "maker",
+          "label": "Manufacturer",
+          "kind": "text",
+          "choices": [],
+          "on_change": "tool-database"
+         },
+         {
+          "key": "diameter",
+          "label": "Diameter",
+          "kind": "text",
+          "choices": [],
+          "on_change": "tool-database"
+         },
+         {
+          "key": "pinned",
+          "label": "Pinned only",
+          "kind": "toggle",
+          "choices": [],
+          "on_change": "tool-database"
+         },
+         {
+          "key": "status",
+          "label": "Showing",
+          "kind": "text",
+          "choices": [],
+          "on_change": null
+         }
+        ]
+       }
+      }
+     },
+     {
+      "widget": {
+       "form": {
+        "bind": "/picked",
+        "fields": [
+         {
+          "key": "name",
+          "label": "Picked",
+          "kind": "text",
+          "choices": [],
+          "on_change": null
+         },
+         {
+          "key": "pinned",
+          "label": "Pinned",
+          "kind": "toggle",
           "choices": [],
           "on_change": "tool-database"
          }

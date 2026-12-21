@@ -114,6 +114,15 @@ pub struct LibTool {
     pub geometry: Geometry,
     pub cutting: Vec<Cutting>,
     pub numbers: Vec<Number>,
+    /// Who makes it (Amana, Whiteside, ...), when known: Find and the panel's Manufacturer filter
+    /// look here. Absent from the file when not set, so a database without it reads and writes
+    /// as before.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub manufacturer: String,
+    /// The maker's part number (46202, RD1600), when known: Find matches it with or without its
+    /// punctuation.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub part_number: String,
     /// The units its sizes and feeds are shown and typed in (the library keeps mm). Absent: worked
     /// out from its name, so a "1/4 in" tool is in inches.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -394,6 +403,7 @@ pub fn starter() -> Library {
             geometry: g,
             numbers: vec![Number { machine: MACHINE.to_string(), number }],
             units: None,
+            ..LibTool::default()
         }
     };
     let em = |d: f64, fl: f64| Geometry { kind: ToolKind::EndMill, diameter: d, flutes: 2, flute_length: fl, ..Geometry::default() };
@@ -530,6 +540,7 @@ pub fn starter() -> Library {
             .collect(),
         numbers: vec![Number { machine: MACHINE.to_string(), number: 90 }],
         units: Some(crate::setup::JobUnits::Mm),
+        ..LibTool::default()
     };
     lib.groups.push(Group { name: "Lasers".into(), tools: vec![laser] });
     lib
