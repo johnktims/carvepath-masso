@@ -127,6 +127,7 @@ pub const PROPS: &[(&str, &[&str])] = &[
             "profiles",
             "tool",
             "max_depth",
+            "clear_tool",
             "flat_tool_diameter",
             "stepover",
             "stepdown",

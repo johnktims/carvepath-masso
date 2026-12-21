@@ -607,8 +607,9 @@ fn kind_for(t: &Toolpath, p: &Value) -> Result<Kind, PluginError> {
     if let Some(tool) = tooldb::lookup(p)? {
         kind.use_library_tool(&tool).map_err(|e| bad("tool", e.0))?;
     }
-    // An inlay's clearing end mill from the Tool Database: its number, name, size and feeds.
-    if t.kind == "inlay"
+    // A V-carve's or an inlay's clearing end mill from the Tool Database: its number, name, size
+    // and feeds.
+    if matches!(t.kind, "inlay" | "carve")
         && let Some(tool) = tooldb::lookup_field(p, "clear_tool")?
     {
         kind.use_library_clear_tool(&tool).map_err(|e| bad("clear_tool", e.0))?;

@@ -604,10 +604,16 @@
               "title": "Max depth",
               "x-solidcraft-section": "V-carve"
             },
+            "clear_tool": {
+              "type": "string",
+              "title": "Clearing tool",
+              "description": "End mill from the Tool Database that clears wide floors, by its number on this machine (its number, speeds, feeds and pass depth go in the G-code); None: the diameter below, loaded by hand",
+              "x-solidcraft-choices": "hook"
+            },
             "flat_tool_diameter": {
               "type": "number",
               "default": 0,
-              "description": "Flat end mill for clearing wide floors (0: V-bit only)",
+              "description": "Flat end mill for clearing wide floors when the clearing tool is None (0: V-bit only)",
               "x-solidcraft-unit-from": "units",
               "title": "Clearing tool diameter"
             },
@@ -615,7 +621,8 @@
               "$ref": "#/$defs/stepover"
             },
             "stepdown": {
-              "$ref": "#/$defs/stepdown"
+              "$ref": "#/$defs/stepdown",
+              "description": "Clearing depth per layer (0: the clearing tool's pass depth, or full depth at once with None)"
             },
             "floor_ridge": {
               "$ref": "#/$defs/floor_ridge"

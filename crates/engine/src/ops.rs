@@ -65,6 +65,10 @@ pub struct Tool {
     /// The tool library entry it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_name: Option<String>,
+    /// The stable id of the tool library entry it came from (names and numbers can be shared or
+    /// change): a clearing tool is found again by it at export. Absent in tools saved before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
     /// The material whose cutting data its feeds and speed are, when it came from the Tool
     /// Database: a G-code export for another material takes that material's instead.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,7 @@ impl Default for Tool {
             tip_radius: 0.0,
             number: None,
             library_name: None,
+            library_id: None,
             material: None,
             power_pct: 0.0,
             passes: 0,

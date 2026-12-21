@@ -86,9 +86,14 @@ fn filed_name(toolpath: &str, blank: Blank) -> String {
 }
 
 /// Check the actual selected spindle tools for the MASSO post. T0 and T101+ are reserved for
-/// other devices; an inlay's V-bit and clearing end mill are different physical tools.
+/// other devices; an inlay's (or a V-carve's) V-bit and clearing end mill are different physical
+/// tools. A V-carve is checked only with a numbered clearing tool, so older ones export as before.
 fn inlay_tool_numbers(def: &carvepath_engine::job::ToolpathDef, setup: &Setup) -> Result<(), PluginError> {
-    let Kind::Inlay { v_tool, clear_tool, .. } = &def.kind else { return Ok(()) };
+    let (v_tool, clear_tool) = match &def.kind {
+        Kind::Inlay { v_tool, clear_tool, .. } => (v_tool, clear_tool),
+        Kind::Vcarve { v_tool, clear_tool, .. } if clear_tool.as_ref().is_some_and(|t| t.number.is_some()) => (v_tool, clear_tool),
+        _ => return Ok(()),
+    };
     if setup.machine_or_default().dialect != Dialect::Masso {
         return Ok(());
     }
@@ -257,7 +262,9 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             wrapped_engrave_settings(def)?;
             wrapped_engrave_sketch(def)?;
         }
-        inlay_tool_numbers(def, setup)?;
+        // Checked as the job will cut them: a clearing tool's number is its number on this machine.
+        let resolved = carvepath_engine::job::with_job_feeds(def, meta, setup).map_err(|e| bad("toolpaths", e.0))?;
+        inlay_tool_numbers(&resolved, setup)?;
         let (o, side) = carvepath_engine::job::rebuild(def, meta, setup, &mut models, |cmd, params| {
             run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
         })
@@ -572,7 +579,7 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
         }
         let _ = split_of(options)?;
         let title = format!("Carvepath: {}", def.name);
-        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup);
+        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup).map_err(|e| bad("toolpaths", e.0))?;
         let Kind::Rounding(params) = adjusted.kind else {
             return Err(bad("toolpaths", "the saved operation is not square-stock rounding"));
         };
@@ -590,7 +597,7 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
             return Err(bad("toolpaths", "rotary relief export must select the saved finishing operation"));
         }
         let _ = split_of(options)?;
-        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup);
+        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup).map_err(|e| bad("toolpaths", e.0))?;
         let Kind::RotaryRelief(params) = adjusted.kind else {
             return Err(bad("toolpaths", "saved operation is not rotary relief"));
         };
@@ -1139,6 +1146,63 @@ mod tests {
         assert!(error_text(&inlay_tool_numbers(&def(1, 1), &setup).unwrap_err()).contains("different cutters"));
         setup.machine.as_mut().unwrap().dialect = Dialect::Grbl;
         assert!(inlay_tool_numbers(&def(111, 1), &setup).is_ok());
+    }
+
+    #[test]
+    fn masso_vcarve_clearing_tool_numbers_are_checked_only_when_numbered() {
+        use carvepath_engine::job::ToolpathDef;
+        use carvepath_engine::ops::Tool;
+        let setup =
+            Setup { machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }), ..Default::default() };
+        let def = |bit: Option<u32>, clear: Option<Option<u32>>| ToolpathDef {
+            name: "Panel".into(),
+            sketch: "Panel".into(),
+            drawn: None,
+            form: None,
+            profiles: vec![0],
+            curves: vec![],
+            kind: Kind::Vcarve {
+                params: Default::default(),
+                v_tool: Tool { kind: ToolKind::VBit, number: bit, ..Tool::default() },
+                clear_tool: clear.map(|number| Tool { number, ..Tool::default() }),
+            },
+        };
+        assert!(inlay_tool_numbers(&def(Some(9), Some(Some(2))), &setup).is_ok());
+        assert!(error_text(&inlay_tool_numbers(&def(Some(9), Some(Some(9))), &setup).unwrap_err()).contains("different cutters"));
+        assert!(error_text(&inlay_tool_numbers(&def(Some(9), Some(Some(101))), &setup).unwrap_err()).contains("T1 through T100"));
+        // Without a numbered clearing tool a V-carve exports as it always did.
+        assert!(inlay_tool_numbers(&def(Some(0), None), &setup).is_ok());
+        assert!(inlay_tool_numbers(&def(Some(0), Some(None)), &setup).is_ok());
+    }
+
+    #[test]
+    fn a_vcarve_clearing_number_is_checked_on_the_job_s_machine() {
+        use carvepath_engine::job::{ToolpathDef, with_job_feeds};
+        use carvepath_engine::library::{DESIGN_KEY, Number, copy_value, starter};
+        // On machine Second the clearing end mill (T2 on the first) is numbered 9, like the V-bit.
+        let mut lib = starter();
+        let first = lib.machines[0].clone();
+        lib.machines.push("Second".into());
+        let t2 = lib.find("T2", &first).unwrap().id.clone();
+        lib.find_mut(&t2).unwrap().numbers.push(Number { machine: "Second".into(), number: 9 });
+        let clear = lib.find_mut(&t2).unwrap().tool_for("Softwood", &first);
+        let v = lib.find("T9", &first).unwrap().tool_for("Softwood", &first);
+        let meta = json!({ DESIGN_KEY: copy_value("shop", &lib) });
+        let mut kind = Kind::Vcarve { params: Default::default(), v_tool: v, clear_tool: None };
+        kind.use_library_clear_tool(&clear).unwrap();
+        let def = ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), drawn: None, form: None, profiles: vec![0], curves: vec![], kind };
+        let setup = |machine: &str| Setup {
+            machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }),
+            material_name: Some("Softwood".into()),
+            machine_name: Some(machine.into()),
+            library: Some("shop".into()),
+            ..Default::default()
+        };
+        assert!(inlay_tool_numbers(&with_job_feeds(&def, &meta, &setup(&first)).unwrap(), &setup(&first)).is_ok());
+        let second = setup("Second");
+        assert!(inlay_tool_numbers(&def, &second).is_ok(), "as saved, T2 and T9 differ");
+        let e = inlay_tool_numbers(&with_job_feeds(&def, &meta, &second).unwrap(), &second).unwrap_err();
+        assert!(error_text(&e).contains("same T9"), "{}", error_text(&e));
     }
 
     #[test]

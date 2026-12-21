@@ -891,9 +891,12 @@ fn plug_clearing_starts_at_the_blank_s_top_in_stepdown_layers() {
         assert!(levels.iter().any(|l| (l - z).abs() < 1e-9), "a pass starts at {z}, not on a layer already cut");
     }
 
-    // Stepdown 0: one layer at full depth, still entered from the top.
+    // Stepdown 0 with a clearing tool that has no pass depth (as main saved one): one layer at full
+    // depth, still entered from the top. (With a pass depth, 0 is automatic: see
+    // a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for.)
     let flat = Params { stepdown: 0.0, ..p };
-    let ops = compute(&inlay_def("Fit", inlay.clone(), flat, v.clone(), Some(c.clone()), InlayPart::Male), &sketch).unwrap();
+    let no_pass = Tool { pass_depth: 0.0, ..c.clone() };
+    let ops = compute(&inlay_def("Fit", inlay.clone(), flat, v.clone(), Some(no_pass), InlayPart::Male), &sketch).unwrap();
     let (levels, starts) = clearing_levels(&ops, "plug");
     assert_eq!(levels.len(), 1);
     assert!((levels[0] + 3.8).abs() < 1e-9);
@@ -1001,13 +1004,262 @@ fn a_library_clearing_tool_keeps_its_number_name_and_feeds() {
     let Kind::Inlay { params, clear_tool: Some(t), .. } = &kind else { panic!() };
     assert_eq!((t.number, t.name().as_str(), t.feed, t.rpm), (Some(3), "3 mm end mill", 1500.0, 16000.0));
     assert_eq!(params.flat_tool_diameter, 3.175, "the clearing is planned for the library tool's diameter");
-    assert_eq!(params.stepdown, 1.2, "stepdown 0 takes the tool's pass depth");
+    assert_eq!((params.stepdown, t.pass_depth), (0.0, 1.2), "stepdown 0 stays automatic: the tool's pass depth");
+    assert_eq!(clearing_params(params, Some(t)).stepdown, 1.2);
     // A saved pair reads back as a pair, and a one-blank inlay as before.
     let json = serde_json::to_value(&kind).unwrap();
     assert_eq!(json["part"], "pair");
     let mut both = json;
     both["part"] = serde_json::json!("both");
     assert!(matches!(serde_json::from_value::<Kind>(both).unwrap(), Kind::Inlay { part: InlayPart::Both, .. }));
+}
+
+#[test]
+fn a_vcarve_takes_a_library_clearing_tool_and_refuses_others() {
+    let (p, v, c) = shop_tools();
+    let lib = Tool { diameter: 6.35, feed: 3660.0, plunge_feed: 1000.0, rpm: 16000.0, pass_depth: 1.8, number: Some(2), ..c };
+    let base = Params { max_depth: 5.0, stepdown: 0.0, ..p };
+    let fresh = || Kind::Vcarve { params: base, v_tool: v.clone(), clear_tool: None };
+    let mut kind = fresh();
+    kind.use_library_clear_tool(&lib).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(t), .. } = &kind else { panic!() };
+    assert_eq!((t.number, t.feed, t.plunge_feed, t.rpm), (Some(2), 3660.0, 1000.0, 16000.0));
+    assert_eq!((params.flat_tool_diameter, params.stepdown, t.pass_depth), (6.35, 0.0, 1.8), "stepdown 0 stays automatic");
+    assert_eq!(clearing_params(params, Some(t)).stepdown, 1.8);
+    // The toolpath's own stepdown wins over the tool's pass depth.
+    let mut own = Kind::Vcarve { params: Params { stepdown: 1.0, ..base }, v_tool: v.clone(), clear_tool: None };
+    own.use_library_clear_tool(&lib).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(t), .. } = &own else { panic!() };
+    assert_eq!((params.stepdown, t.pass_depth, clearing_params(params, Some(t)).stepdown), (1.0, 1.0, 1.0));
+    // A hand-set clearing tool (no number or name) is cut as before: stepdown 0 is one layer.
+    let hand = clear_tool_for(&base, 1000.0, 300.0, 18000.0).unwrap();
+    assert_eq!(clearing_params(&base, Some(&hand)).stepdown, 0.0);
+    // Not a flat end mill, or the V-bit's number: refused, and nothing changes.
+    for kind_of in [ToolKind::VBit, ToolKind::BallNose, ToolKind::Drill] {
+        let mut k = fresh();
+        let e = k.use_library_clear_tool(&Tool { kind: kind_of, ..lib.clone() }).unwrap_err();
+        assert!(e.0.contains("flat end mill"), "{}", e.0);
+        assert!(matches!(k, Kind::Vcarve { clear_tool: None, .. }));
+    }
+    let mut k = fresh();
+    let e = k.use_library_clear_tool(&Tool { number: v.number, ..lib.clone() }).unwrap_err();
+    assert!(e.0.contains("same T"), "{}", e.0);
+    // Its clearing is cut by the library tool in layers no deeper than its pass depth, the first
+    // starting at the surface.
+    let sketch = panel();
+    let def =
+        ToolpathDef { name: "Deep".into(), sketch: sketch.name.clone(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind };
+    let ops = compute(&def, &sketch).unwrap();
+    assert_eq!(ops.iter().map(|o| o.tool.number).collect::<Vec<_>>(), vec![Some(2), v.number], "clearing first, then the V-bit");
+    let (mut levels, starts) = clearing_levels(&ops, "Deep");
+    levels.sort_by(|a, b| b.total_cmp(a));
+    assert_eq!(levels.len(), 3, "5 mm in 1.8 mm passes is 3 layers: {levels:?}");
+    let mut above = 0.0;
+    for z in &levels {
+        assert!(above - z <= 1.8 + 1e-9, "{levels:?}");
+        above = *z;
+    }
+    assert!((above + 5.0).abs() < 1e-9, "{levels:?}");
+    assert!(starts.iter().cloned().fold(f64::MIN, f64::max).abs() < 1e-9, "the first layer ramps in from the surface: {starts:?}");
+}
+
+/// The fixture's panel: a 100 x 60 mm rectangle at (40, 40).
+fn panel() -> carvepath_engine::Sketch {
+    let panel = serde_json::json!({"name": "Panel", "curves": [
+        {"id": "a", "type": "line", "start_at": [40.0, 40.0], "end_at": [140.0, 40.0]},
+        {"id": "b", "type": "line", "start_at": [140.0, 40.0], "end_at": [140.0, 100.0]},
+        {"id": "c", "type": "line", "start_at": [140.0, 100.0], "end_at": [40.0, 100.0]},
+        {"id": "d", "type": "line", "start_at": [40.0, 100.0], "end_at": [40.0, 40.0]}],
+        "profiles": [{"index": 0, "curves": ["a", "b", "c", "d"], "holes": []}]});
+    parse_sketch(&panel.to_string()).unwrap()
+}
+
+#[test]
+fn a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for() {
+    use carvepath_engine::library::{DESIGN_KEY, copy_value, starter};
+    use carvepath_engine::setup::Setup;
+    // Made for softwood with T2 (1/4 in end mill: 3.2 mm passes there, 0.5 mm in aluminium).
+    let lib = starter();
+    let machine = lib.machines[0].clone();
+    let t2 = lib.find("T2", &machine).unwrap();
+    let soft = t2.tool_for("Softwood", &machine);
+    let alu = t2.cutting_for("Aluminium", &machine);
+    assert_eq!((soft.pass_depth, alu.pass_depth), (3.2, 0.5));
+    let v = lib.find("T9", &machine).unwrap().tool_for("Softwood", &machine);
+    let meta = serde_json::json!({ DESIGN_KEY: copy_value("shop", &lib) });
+    let setup = |m: &str| Setup { material_name: Some(m.into()), library: Some("shop".into()), ..Setup::default() };
+    let made = |stepdown: f64| {
+        let params = Params { bit_angle_deg: 90.0, max_depth: 5.0, stepdown, ..Params::default() };
+        let mut kind = Kind::Vcarve { params, v_tool: v.clone(), clear_tool: None };
+        kind.use_library_clear_tool(&soft).unwrap();
+        ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind }
+    };
+    let sketch = panel();
+    let layers = |def: &ToolpathDef, material: &str| {
+        let ops = compute(&with_job_feeds(def, &meta, &setup(material)).unwrap(), &sketch).unwrap();
+        let clearing = ops.iter().find(|o| o.name.contains("clearing")).unwrap();
+        let (mut levels, _) = clearing_levels(&ops, "Panel");
+        levels.sort_by(|a, b| b.total_cmp(a));
+        (levels, clearing.tool.rpm, clearing.tool.feed)
+    };
+    // Automatic stepdown (saved as 0): softwood's 3.2 mm passes, then aluminium's 0.5 mm ones,
+    // with its speed and feed, without editing the toolpath.
+    let auto = made(0.0);
+    let (levels, ..) = layers(&auto, "Softwood");
+    assert_eq!(levels.len(), 2, "{levels:?}");
+    let (levels, rpm, feed) = layers(&auto, "Aluminium");
+    assert_eq!((levels.len(), rpm, feed), (10, alu.rpm, alu.feed), "{levels:?}");
+    assert!(levels.windows(2).all(|w| w[0] - w[1] <= 0.5 + 1e-9) && levels[0] >= -0.5 - 1e-9, "{levels:?}");
+    // A set stepdown stays whatever the material.
+    let (levels, rpm, _) = layers(&made(1.0), "Aluminium");
+    assert_eq!((levels.len(), rpm), (5, alu.rpm), "{levels:?}");
+}
+
+/// The fixture V-carve (90 degree T9, 5 mm deep, automatic stepdown unless `stepdown`) with
+/// `clear` as its clearing tool.
+fn panel_vcarve(v: Tool, clear: &Tool, stepdown: f64) -> ToolpathDef {
+    let params = Params { bit_angle_deg: 90.0, max_depth: 5.0, stepdown, ..Params::default() };
+    let mut kind = Kind::Vcarve { params, v_tool: v, clear_tool: None };
+    kind.use_library_clear_tool(clear).unwrap();
+    ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind }
+}
+
+/// The clearing operation's tool and its layers, top down, as exported for `setup`.
+fn exported_clearing(def: &ToolpathDef, lib: &carvepath_engine::library::Library, setup: &carvepath_engine::setup::Setup) -> (Tool, Vec<f64>) {
+    let meta = serde_json::json!({ carvepath_engine::library::DESIGN_KEY: carvepath_engine::library::copy_value("shop", lib) });
+    let ops = compute(&with_job_feeds(def, &meta, setup).unwrap(), &panel()).unwrap();
+    let (mut levels, _) = clearing_levels(&ops, "Panel");
+    levels.sort_by(|a, b| b.total_cmp(a));
+    (ops.iter().find(|o| o.name.contains("clearing")).unwrap().tool.clone(), levels)
+}
+
+#[test]
+fn a_clearing_tool_is_found_by_its_library_id_not_a_shared_name() {
+    use carvepath_engine::setup::Setup;
+    // T1 renamed like T2, T1's softwood passes 3.2 mm and T2's 0.5 mm.
+    let mut lib = carvepath_engine::library::starter();
+    let machine = lib.machines[0].clone();
+    let (t1, t2) = (lib.find("T1", &machine).unwrap().id.clone(), lib.find("T2", &machine).unwrap().id.clone());
+    let name = lib.find_mut(&t2).unwrap().name.clone();
+    for (id, depth) in [(&t1, 3.2), (&t2, 0.5)] {
+        let t = lib.find_mut(id).unwrap();
+        t.name = name.clone();
+        t.cutting.iter_mut().filter(|c| c.material == "Softwood").for_each(|c| c.pass_depth = depth);
+    }
+    let soft = lib.find_mut(&t2).unwrap().tool_for("Softwood", &machine);
+    assert_eq!((soft.number, soft.pass_depth, soft.library_id.as_deref()), (Some(2), 0.5, Some(t2.as_str())));
+    let v = lib.find("T9", &machine).unwrap().tool_for("Softwood", &machine);
+    let setup = Setup { material_name: Some("Softwood".into()), library: Some("shop".into()), ..Setup::default() };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &setup);
+    assert_eq!((tool.number, tool.pass_depth, levels.len()), (Some(2), 0.5, 10), "{levels:?}");
+    // Saved before ids were kept: its name and number together still find T2.
+    let legacy = Tool { library_id: None, ..soft.clone() };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v, &legacy, 0.0), &lib, &setup);
+    assert_eq!((tool.number, tool.pass_depth, levels.len()), (Some(2), 0.5, 10), "{levels:?}");
+}
+
+#[test]
+fn a_clearing_tool_takes_its_number_and_cutting_row_from_the_job_s_machine() {
+    use carvepath_engine::library::{Cutting, Number};
+    use carvepath_engine::setup::Setup;
+    // A second machine where T2 is T22, with its own softwood row.
+    let mut lib = carvepath_engine::library::starter();
+    let first = lib.machines[0].clone();
+    lib.machines.push("Second".into());
+    let t2 = lib.find("T2", &first).unwrap().id.clone();
+    let entry = lib.find_mut(&t2).unwrap();
+    entry.numbers.push(Number { machine: "Second".into(), number: 22 });
+    entry.cutting.push(Cutting {
+        material: "Softwood".into(),
+        machine: "Second".into(),
+        pass_depth: 0.5,
+        stepover: 0.4,
+        rpm: 12000.0,
+        feed: 1100.0,
+        plunge_feed: 200.0,
+        ..Cutting::default()
+    });
+    let soft = lib.find_mut(&t2).unwrap().tool_for("Softwood", &first);
+    let v = lib.find("T9", &first).unwrap().tool_for("Softwood", &first);
+    let on = |machine: &str| Setup {
+        material_name: Some("Softwood".into()),
+        machine_name: Some(machine.into()),
+        library: Some("shop".into()),
+        ..Setup::default()
+    };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &on(&first));
+    assert_eq!((tool.number, tool.rpm, tool.feed, tool.plunge_feed, levels.len()), (Some(2), 16000.0, 3660.0, 1000.0, 2));
+    // Switched to Second without editing: T22 with Second's speed, feeds and passes, together.
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &on("Second"));
+    assert_eq!((tool.number, tool.rpm, tool.feed, tool.plunge_feed, levels.len()), (Some(22), 12000.0, 1100.0, 200.0, 10));
+    // A set stepdown keeps its layers there.
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 1.0), &lib, &on("Second"));
+    assert_eq!((tool.number, levels.len()), (Some(22), 5));
+    // Not numbered on the job's machine: no stale number from the other one.
+    lib.find_mut(&t2).unwrap().numbers.retain(|n| n.machine != "Second");
+    let (tool, _) = exported_clearing(&panel_vcarve(v, &soft, 0.0), &lib, &on("Second"));
+    assert_eq!(tool.number, None);
+}
+
+#[test]
+fn a_saved_clearing_tool_edited_in_the_tool_database_is_refused_or_replanned() {
+    use carvepath_engine::library::{DESIGN_KEY, Library, copy_value, starter};
+    use carvepath_engine::setup::Setup;
+    let lib = starter();
+    let machine = lib.machines[0].clone();
+    let t2 = lib.find("T2", &machine).unwrap().id.clone();
+    let soft = lib.find("T2", &machine).unwrap().tool_for("Softwood", &machine);
+    let v = lib.find("T9", &machine).unwrap().tool_for("Softwood", &machine);
+    let def = panel_vcarve(v, &soft, 0.0);
+    let setup = Setup { material_name: Some("Softwood".into()), library: Some("shop".into()), ..Setup::default() };
+    let export = |lib: &Library| with_job_feeds(&def, &serde_json::json!({ DESIGN_KEY: copy_value("shop", lib) }), &setup);
+    let edited = |edit: &dyn Fn(&mut Library)| {
+        let mut l = lib.clone();
+        edit(&mut l);
+        l
+    };
+    // T2's entry made a ball nose (same id, renamed, renumbered T22): refused, not sent as T22.
+    let ball = edited(&|l| {
+        let t = l.find_mut(&t2).unwrap();
+        t.geometry.kind = ToolKind::BallNose;
+        t.name = "Ball nose".into();
+        t.numbers[0].number = 22;
+    });
+    let e = export(&ball).unwrap_err().0;
+    assert!(e.starts_with("Panel: ") && e.contains("BallNose") && e.contains("flat end mill"), "{e}");
+    // T2's entry deleted and its number given to the T4 ball nose: refused, no stale T2.
+    let gone = edited(&|l| {
+        for g in &mut l.groups {
+            g.tools.retain(|t| t.id != t2);
+        }
+        let t4 = l.find("T4", &machine).unwrap().id.clone();
+        l.find_mut(&t4).unwrap().numbers[0].number = 2;
+    });
+    let e = export(&gone).unwrap_err().0;
+    assert!(e.contains("no longer in the Tool Database"), "{e}");
+    // T2's diameter changed to 10 mm: the clearing is planned for 10 mm.
+    let wide = edited(&|l| l.find_mut(&t2).unwrap().geometry.diameter = 10.0);
+    let resolved = export(&wide).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(ct), .. } = &resolved.kind else { panic!() };
+    assert_eq!((params.flat_tool_diameter, ct.diameter), (10.0, 10.0));
+    let ops = compute(&resolved, &panel()).unwrap();
+    let clearing = ops.iter().find(|o| o.name.contains("clearing")).unwrap();
+    assert_eq!(clearing.tool.diameter, 10.0);
+    let x_min = |ops: &[Operation]| {
+        ops.iter()
+            .filter(|o| o.name.contains("clearing"))
+            .flat_map(|o| o.passes.iter())
+            .flat_map(|p| p.moves.iter())
+            .map(|m| m.to[0])
+            .fold(f64::MAX, f64::min)
+    };
+    let before = compute(&export(&lib).unwrap(), &panel()).unwrap();
+    // The outermost lap's centre sits a tool radius inside the floor: 5 mm, not 3.175 mm.
+    assert!((x_min(&ops) - x_min(&before) - (5.0 - 3.175)).abs() < 1e-3, "{} {}", x_min(&ops), x_min(&before));
+    // Unedited, the saved tool exports as it was made.
+    let same = export(&lib).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(ct), .. } = &same.kind else { panic!() };
+    assert_eq!((params.flat_tool_diameter, ct.number, ct.diameter), (6.35, Some(2), 6.35));
 }
 
 #[test]

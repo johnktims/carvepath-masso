@@ -6,6 +6,12 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: V-carve takes a **Clearing tool** from the Tool Database, as V-carve inlay does. A
+  numbered end mill is changed to by its T number (no load-by-hand pause), runs at its own speed
+  and feeds and clears in layers no deeper than its pass depth for the job's material and machine,
+  also after the material changes (a stepdown set on the toolpath still wins). A V-bit, ball nose or drill is refused as the clearing tool, and so is an end mill with the
+  V-bit's number. **None**, the default, keeps the diameter field, and existing V-carves export
+  the same G-code.
 - Fixed: a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile that leaves out
   whole picked shapes because its tool doesn't fit in them now says how many, for example
   "1 of 2 shapes not cut: the 1/4 in end mill does not fit": in its reply, in the Toolpaths
