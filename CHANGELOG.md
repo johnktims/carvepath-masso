@@ -6,6 +6,12 @@ from this repository and released together.
 
 ## Unreleased
 
+- Fixed: a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile that leaves out
+  whole picked shapes because its tool doesn't fit in them now says how many, for example
+  "1 of 2 shapes not cut: the 1/4 in end mill does not fit": in its reply, in the Toolpaths
+  panel's Status (kept in the design) and as a WARNING at the top of its exported files. Before,
+  those shapes were dropped without a word. The cutting moves are unchanged, and a design whose
+  shapes are all cut exports byte for byte as before.
 - Changed: a router **Profile** of a shape with holes (a ring, a letter with counters, a plate with
   holes) cuts each hole to full depth before the shape's outline, so the part is still held by the
   sheet while its holes are cut. Before, the outline came first and the part could come loose

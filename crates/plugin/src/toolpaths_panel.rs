@@ -104,7 +104,7 @@ pub fn refresh() -> Result<(), PluginError> {
             None => total.1 += 1,
         }
         data.push(d(row("time"), UiValue::Text(secs.map(carvepath_engine::estimate::duration_text).unwrap_or_default())));
-        data.push(d(row("status"), UiValue::Text(status(&job, t, &st, &mut seen).into())));
+        data.push(d(row("status"), UiValue::Text(status(&job, t, &st, &mut seen))));
     }
     // The whole job's time, as a last row (not a toolpath: picking it picks nothing).
     if !job.toolpaths.is_empty() {
@@ -151,20 +151,23 @@ fn total_text(seconds: f64, unknown: usize) -> String {
 
 /// Whether a toolpath still matches the design: its sketch or body and the setup as they were
 /// when it was made. Blank when that isn't known (made before 0.2.4, or the design couldn't be
-/// read).
+/// read). A toolpath that matches but couldn't do all it was asked (shapes the tool does not
+/// fit in) says what instead of "Up to date"; a changed one says to redraw, which makes its
+/// warning anew.
 fn status(
     job: &carvepath_engine::job::Job,
     def: &carvepath_engine::job::ToolpathDef,
     st: &setup::Setup,
     seen: &mut std::collections::HashMap<String, String>,
-) -> &'static str {
+) -> String {
+    let warning = job.warning(&def.name).map(String::from);
     if !job.sources.contains_key(&def.name) {
-        return "";
+        return warning.unwrap_or_default();
     }
     match carvepath_engine::job::sources_fingerprint(def, st, seen, crate::engine_run).map(|now| job.out_of_date(&def.name, &now)) {
-        Ok(Some(true)) => CHANGED,
-        Ok(Some(false)) => "Up to date",
-        _ => "",
+        Ok(Some(true)) => CHANGED.into(),
+        Ok(Some(false)) => warning.unwrap_or_else(|| "Up to date".into()),
+        _ => warning.unwrap_or_default(),
     }
 }
 
