@@ -14,7 +14,9 @@ from this repository and released together.
   Such picks are saved in a form earlier builds refuse to read rather than cut part of a word.
   Toolpaths picked by earlier builds export the same bytes while their sketch and setup are
   unchanged, and are refused by name, on Redraw and export, once either changes; Edit opens their
-  form with the stale picks cleared. A pocket and plug kept in different forms that cut the same
+  form with the stale picks cleared. Picks of a sketch holding text made before 0.2.4 (no
+  record of what the toolpath was made from) are refused even unchanged and need picking once
+  more; Redraw changed lists them as failed. A pocket and plug kept in different forms that cut the same
   shapes are still checked against each other.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on

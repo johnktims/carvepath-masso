@@ -319,8 +319,9 @@ toolpath made from only some of the shapes is refused on Redraw and export, by n
 sketch gains or loses shapes, a picked shape changes or the words of its text change: edit it and
 pick again. Toolpaths picked by earlier releases cut as before while their sketch and the setup are
 unchanged; once either changes (Changed: Redraw) they are refused the same way until picked again,
-since their saved picks can't say which shapes they meant. Edit still opens the form, with the
-stale picks cleared. The status is checked
+since their saved picks can't say which shapes they meant. Picks of a sketch holding text made
+before 0.2.4 (blank status) have nothing to tell an edit by, so they are refused even unchanged and
+need picking once more. Edit still opens the form, with the stale picks cleared. The status is checked
 whenever a Carvepath command runs (press **Toolpaths** to check now), and is blank for toolpaths
 made before 0.2.4 until they are redrawn.
 

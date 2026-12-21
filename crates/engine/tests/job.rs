@@ -1245,3 +1245,37 @@ fn a_followed_pick_is_saved_where_older_readers_refuse_it() {
     assert!(saved.get("follow").is_none() && saved.get("picked_from").is_none());
     assert_eq!(saved["profiles"], json!([1, 2]));
 }
+
+#[test]
+fn picks_of_an_earlier_build_are_refused_once_they_cannot_be_trusted() {
+    use serde_json::json;
+    let setup = carvepath_engine::setup::Setup::default();
+    let square = |link: &str| {
+        json!({"name": "Sign", "curves": [
+            {"id": "a", "type": "line", "start_at": [0, 0], "end_at": [10, 0], "link": link},
+            {"id": "b", "type": "line", "start_at": [10, 0], "end_at": [10, 10], "link": link},
+            {"id": "c", "type": "line", "start_at": [10, 10], "end_at": [0, 10], "link": link},
+            {"id": "d", "type": "line", "start_at": [0, 10], "end_at": [0, 0], "link": link}],
+            "profiles": [{"index": 0, "curves": ["a", "b", "c", "d"], "holes": []}],
+            "links": if link.is_empty() { json!([]) } else { json!([{"id": link, "kind": "text", "source": {"text": "O"}}]) }})
+    };
+    let mut job = Job::default();
+    job.upsert(sign_pocket(vec![0]));
+    let def = job.toolpaths[0].clone();
+    assert!(def.legacy_picks());
+    let check = |job: &Job, sketch: serde_json::Value| check_legacy_picks(job, &def, &setup, &mut Default::default(), move |_, _| Ok(sketch.clone()));
+    // No fingerprint: refused in a sketch holding text, left as it is in one without.
+    let e = check(&job, square("j1")).unwrap_err().0;
+    assert!(e.starts_with("Letters: ") && e.contains("pick them again"), "{e}");
+    assert!(check(&job, square("")).is_ok());
+    // A fingerprint: fine while it matches, refused once it doesn't.
+    let now = sources_fingerprint(&def, &setup, &mut Default::default(), |_, _| Ok(square("j1"))).unwrap();
+    job.sources.insert("Letters".into(), now);
+    assert!(check(&job, square("j1")).is_ok());
+    job.sources.insert("Letters".into(), "0".repeat(16));
+    assert!(check(&job, square("j1")).unwrap_err().0.contains("has changed since"));
+    // Picks of this build know their shapes and aren't checked this way.
+    let mut picked = sign_pocket(vec![0]);
+    picked.keep_picks(&sign("O")).unwrap();
+    assert!(!picked.legacy_picks());
+}

@@ -315,7 +315,12 @@ pub fn redraw_changed() -> Result<Value, PluginError> {
     let changed: Vec<String> = job
         .toolpaths
         .iter()
-        .filter(|t| matches!(t.kind, carvepath_engine::job::Kind::RotaryRelief(_)) || status(&job, t, &st, &mut seen) == CHANGED)
+        .filter(|t| {
+            matches!(t.kind, carvepath_engine::job::Kind::RotaryRelief(_))
+                || status(&job, t, &st, &mut seen) == CHANGED
+                // No fingerprint to say it changed, but its picks can't be trusted: list it as failed.
+                || (!job.sources.contains_key(&t.name) && check_legacy_picks(&job, t).is_err())
+        })
         .map(|t| t.name.clone())
         .collect();
     let (mut redrawn, mut failed, mut left) = (Vec::new(), Vec::new(), Vec::new());

@@ -20,7 +20,8 @@ saved by main exports the same bytes with both builds, and that the older export
 design saved in the new form (every letter, or some of them) without writing a file. Signs saved
 by main and then edited (every letter, or S and H) are refused by name on export and on Redraw
 with no file written, and Edit reopens them to pick again. An inlay pocket replaced by this build
-next to a plug saved by main is still checked against that plug.
+next to a plug saved by main is still checked against that plug. Text picks saved without a
+fingerprint (as before 0.2.4) are refused, unchanged or edited, until picked again.
 """
 import argparse
 import json
@@ -275,6 +276,31 @@ if args.old_dist:
             assert name in out and program(f"{stem}-redrawn.zip") is None, out[-600:]
         edit_reaches_the_form(src, name)
         print(f"main-saved {name!r} edited: refused on export and Redraw, Edit reaches its form:", redraw["failed"][0]["error"][:110])
+
+    # Signs from before fingerprints were kept (simulated: main's saves without `sources`) can't
+    # tell an edit, so their text picks are refused even unchanged, and once edited, until picked
+    # again; Redraw changed lists them as failed.
+    for src, name in (("main-vcarve.sc", "Letters"), ("main-partial.sc", "S and H")):
+        old_job = new.run([("document.inspect", dict(timeline=False, bodies=False))], src=src)
+        job = ok(old_job)[0]["metadata"]["org.carvepath.job"]
+        job.pop("sources", None)
+        unverified = f"unverified-{name.replace(' ', '')}.sc"
+        ok(new.run([("document.metadata.set", dict(values={"org.carvepath.job": job}))], src=src, save=unverified))
+        reread = ok(new.run([("document.inspect", dict(timeline=False, bodies=False))], src=unverified))[0]["metadata"]["org.carvepath.job"]
+        assert "sources" not in reread and reread["toolpaths"][0]["profiles"] == job["toolpaths"][0]["profiles"], reread
+        for words in [None, *WORDS]:
+            steps = edit(words) if words else []
+            stem = f"unverified-{name.replace(' ', '')}-{words or 'SHOP'}"
+            out = failed(new.run(steps + [export(f"{stem}.zip")], src=unverified))
+            assert name in out and "pick them again" in out, out[-600:]
+            assert program(f"{stem}.zip") is None
+            redraw = ok(new.run(steps + [("carvepath.toolpaths", {}), ("carvepath.toolpath-redraw-changed", {})], src=unverified))[-1]
+            assert not redraw["redrawn"] and [f["toolpath"] for f in redraw["failed"]] == [name], redraw
+            out = failed(new.run(steps + [("carvepath.toolpaths", {}), ("carvepath.toolpath-redraw-changed", {}),
+                                          export(f"{stem}-redrawn.zip")], src=unverified))
+            assert name in out and program(f"{stem}-redrawn.zip") is None, out[-600:]
+        edit_reaches_the_form(unverified, name)
+        print(f"unverified {name!r}: refused unchanged and edited, Redraw changed fails it:", redraw["failed"][0]["error"][:110])
 
     # An inlay pocket replaced by this build next to a plug saved by main still has to fit it.
     inlay = lambda name, part, depth: ("carvepath.v-carve-inlay", dict(

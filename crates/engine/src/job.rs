@@ -1383,8 +1383,10 @@ pub fn sources_fingerprint(
 /// Refuses a toolpath whose profiles were picked by an earlier build (bare indices) once what it
 /// was made from has changed: an edited sketch may number its shapes differently (a text edited
 /// to more letters keeps the first indices, other letters), so the picks no longer say what to
-/// cut. Unchanged, it cuts as it always did. A toolpath made before fingerprints were kept can't
-/// be told and is left as it is. `seen` and `run` as for [`sources_fingerprint`].
+/// cut. Unchanged, it cuts as it always did. A toolpath made before fingerprints were kept has
+/// nothing to tell an edit by: in a sketch holding text (whose words may have been edited) it is
+/// refused too, even if unchanged, and needs picking once more; elsewhere it is left as it is.
+/// `seen` and `run` as for [`sources_fingerprint`].
 pub fn check_legacy_picks(
     job: &Job,
     def: &ToolpathDef,
@@ -1395,7 +1397,25 @@ pub fn check_legacy_picks(
     if !def.legacy_picks() || def.kind.relief().is_some() || def.kind.image().is_some() {
         return Ok(());
     }
-    let Some(then) = job.sources.get(&def.name) else { return Ok(()) };
+    let Some(then) = job.sources.get(&def.name) else {
+        let mut run = run;
+        let inspected = match run("sketch.inspect", serde_json::json!({ "sketch": def.sketch })) {
+            Ok(v) => v,
+            // A missing sketch is refused when the toolpath is made from it.
+            Err(e) if is_gone(&e.0) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let sketch = crate::parse_sketch(&inspected.to_string()).map_err(|e| Error(format!("{}: {e}", def.name)))?;
+        if sketch.links.iter().any(|l| l.kind == "text") {
+            return err(format!(
+                "{}: its shapes were picked by an earlier Carvepath that kept no record of what they were, and sketch '{}' holds \
+                 text whose words may have been edited since, so which shapes the picks mean is unclear: edit the toolpath and \
+                 pick them again",
+                def.name, def.sketch
+            ));
+        }
+        return Ok(());
+    };
     if &sources_fingerprint(def, setup, seen, run)? != then {
         return err(format!(
             "{}: its shapes were picked by an earlier Carvepath, and sketch '{}' or the setup has changed since, so which shapes \
