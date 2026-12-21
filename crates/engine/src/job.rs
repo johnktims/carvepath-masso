@@ -203,25 +203,37 @@ impl Kind {
 }
 
 impl Kind {
-    /// An inlay's clearing tool from the Tool Database: its number, name, diameter, speeds and
-    /// feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of its own.
+    /// A V-carve's or an inlay's clearing tool from the Tool Database: its number, name, diameter,
+    /// speeds and feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of
+    /// its own. The toolpath's stepdown is kept as set: 0 stays automatic, so the layers follow the
+    /// tool's pass depth for the job's material and machine when it is cut (see [`clearing_params`]).
+    /// A V-carve's clearing tool must not share the V-bit's number (the V-bit is set first).
     pub fn use_library_clear_tool(&mut self, lib: &Tool) -> Result<(), Error> {
-        let Kind::Inlay { params, clear_tool, .. } = self else {
-            return err("only an inlay takes a clearing tool here");
+        let (whose, params, clear_tool, v_number) = match self {
+            Kind::Inlay { params, clear_tool, .. } => ("an inlay's", params, clear_tool, None),
+            Kind::Vcarve { params, clear_tool, v_tool } => ("a V-carve's", params, clear_tool, v_tool.number),
+            _ => return err("only a V-carve or an inlay takes a clearing tool here"),
         };
         if lib.kind != ToolKind::EndMill {
-            return err(format!("{} is a {:?}; an inlay's clearing tool must be a flat end mill", lib.name(), lib.kind));
+            return err(format!("{} is a {:?}; {whose} clearing tool must be a flat end mill", lib.name(), lib.kind));
+        }
+        if let Some(n) = lib.number
+            && v_number == Some(n)
+        {
+            return err(format!(
+                "{} and the V-bit are different cutters with the same T{n}; pick a clearing end mill with another number",
+                lib.name()
+            ));
         }
         if !(lib.diameter > 0.0) {
             return err(format!("{} has no diameter", lib.name()));
         }
         params.flat_tool_diameter = lib.diameter;
-        if params.stepdown <= 0.0 && lib.pass_depth > 0.0 {
-            params.stepdown = lib.pass_depth;
-        }
         let mut t = lib.clone();
         t.stepover = params.stepover;
-        t.pass_depth = params.stepdown;
+        if params.stepdown > 0.0 {
+            t.pass_depth = params.stepdown;
+        }
         *clear_tool = Some(t);
         Ok(())
     }
@@ -486,6 +498,14 @@ pub struct Job {
     /// differs is out of date: its drawing and time no longer match the design.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Where each toolpath's operations reach, in design coordinates, as when it was made: for
+    /// the Toolpaths panel to check against the Job Setup as it is now. By toolpath name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reach: std::collections::BTreeMap<String, Vec<crate::setup::Reach>>,
+    /// What each toolpath couldn't do as asked when it was made (shapes the tool does not fit
+    /// in, say), for the Toolpaths panel. By toolpath name; none kept for a toolpath without.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub warnings: std::collections::BTreeMap<String, String>,
 }
 
 /// The single Profile or Pocket eligible for a wrapped path preview. The exporter separately
@@ -645,6 +665,8 @@ impl Job {
         for n in &gone {
             self.seconds.remove(n);
             self.sources.remove(n);
+            self.reach.remove(n);
+            self.warnings.remove(n);
         }
         gone
     }
@@ -653,11 +675,32 @@ impl Job {
         self.toolpaths.retain(|t| t.name != name);
         self.seconds.remove(name);
         self.sources.remove(name);
+        self.reach.remove(name);
+        self.warnings.remove(name);
         n != self.toolpaths.len()
     }
     /// How long a toolpath takes as a file of its own, seconds, if that was worked out.
     pub fn time(&self, name: &str) -> Option<f64> {
         self.toolpaths.iter().any(|t| t.name == name).then(|| self.seconds.get(name).copied()).flatten()
+    }
+    /// What a toolpath couldn't do as asked when it was made, if anything.
+    pub fn warning(&self, name: &str) -> Option<&str> {
+        self.toolpaths.iter().any(|t| t.name == name).then(|| self.warnings.get(name).map(String::as_str)).flatten()
+    }
+    /// Keep what `ops`, a toolpath's operations, couldn't do as asked (their `warnings`), or
+    /// forget an earlier toolpath's when they did it all.
+    pub fn set_warnings(&mut self, name: &str, ops: &[Operation]) {
+        let several = ops.len() > 1;
+        let text = ops
+            .iter()
+            .flat_map(|o| o.warnings.iter().map(move |w| if several { format!("{}: {w}", o.name) } else { w.clone() }))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if text.is_empty() {
+            self.warnings.remove(name);
+        } else {
+            self.warnings.insert(name.to_string(), text);
+        }
     }
     /// Whether a toolpath is out of date, given what its sources' fingerprint is now: None when
     /// it was made before fingerprints were kept.
@@ -715,6 +758,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
     };
     match &def.kind {
         Kind::Vcarve { params, v_tool, clear_tool } => {
+            let params = &clearing_params(params, clear_tool.as_ref());
             let tp = crate::vcarve(sketch, params)?;
             let mut ops = ops::vcarve_operations(&tp, params, v_tool, clear_tool.as_ref(), &def.name);
             for o in &mut ops {
@@ -753,6 +797,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
             err(format!("{}: a 3D toolpath is computed from its model, not a sketch", def.name))
         }
         Kind::Inlay { inlay, params, v_tool, clear_tool, part } => {
+            let params = &clearing_params(params, clear_tool.as_ref());
             // The plug's background must be cleared flat around it: uncut
             // background would stop the plug from seating in the pocket.
             if *part != InlayPart::Female && clear_tool.is_none() {
@@ -809,6 +854,12 @@ pub fn inlay_blank(def: &ToolpathDef, op: &Operation) -> Option<Blank> {
     } else {
         None
     }
+}
+
+/// Whether an operation cuts the Job Setup's material, so is checked against its thickness and
+/// edges: all but a two-blank inlay's plug, which is cut from a blank of its own.
+pub fn cuts_job_material(def: &ToolpathDef, op: &Operation) -> bool {
+    inlay_blank(def, op) != Some(Blank::Plug)
 }
 
 /// What the files of a two-blank inlay say about their blanks, at the top.
@@ -1213,15 +1264,36 @@ pub type Models = std::collections::HashMap<String, crate::relief::Heightmap>;
 
 /// `def` with its Tool Database tool's feeds and speed for the job's material (see
 /// [`crate::library::feeds_for_job`]), from the design's copy of its database.
-pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate::setup::Setup) -> ToolpathDef {
+pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate::setup::Setup) -> Result<ToolpathDef, Error> {
     let mut def = def.clone();
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
-        if let Kind::Inlay { clear_tool: Some(ct), .. } = &mut def.kind {
-            crate::library::feeds_for_job(ct, &lib, setup);
+        if let Kind::Inlay { params, clear_tool: Some(ct), .. } | Kind::Vcarve { params, clear_tool: Some(ct), .. } = &mut def.kind {
+            // The clearing tool's shape, number, speed, feeds and (automatic stepdown: 0) pass
+            // depth for this job's material and machine, not the ones it had when the toolpath was
+            // made; the clearing is planned for its diameter now.
+            crate::library::clear_tool_for_job(ct, &lib, setup, params.stepdown <= 0.0).map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
+            if from_library(ct) {
+                params.flat_tool_diameter = ct.diameter;
+            }
         }
     }
-    def
+    Ok(def)
+}
+
+/// Whether `tool` came from the Tool Database (a hand-set clearing tool has neither).
+fn from_library(tool: &Tool) -> bool {
+    tool.number.is_some() || tool.library_name.is_some()
+}
+
+/// The settings a V-carve's or an inlay's clearing is cut with: an automatic stepdown (0) with a
+/// Tool Database clearing tool takes that tool's pass depth. A set stepdown, and a hand-set
+/// clearing tool, are used as they are.
+pub fn clearing_params(params: &Params, clear_tool: Option<&Tool>) -> Params {
+    match clear_tool {
+        Some(ct) if params.stepdown <= 0.0 && from_library(ct) && ct.pass_depth > 0.0 => Params { stepdown: ct.pass_depth, ..*params },
+        _ => *params,
+    }
 }
 
 /// One toolpath's operations, rebuilt from the design as it is now, as the exporter writes them:
@@ -1238,7 +1310,7 @@ pub fn rebuild(
 ) -> Result<(Vec<Operation>, crate::setup::Side), Error> {
     use crate::setup::Side;
     let detail = setup.job.map_or(1.0, |j| j.resolution.detail());
-    let def = &with_model_gap(&with_detail(&with_job_feeds(def, meta, setup), detail), setup);
+    let def = &with_model_gap(&with_detail(&with_job_feeds(def, meta, setup)?, detail), setup);
     if matches!(def.kind, Kind::Rounding(_) | Kind::RotaryRelief(_)) {
         return err("this stock-aware rotary path is rebuilt by its dedicated post");
     }
@@ -1376,7 +1448,9 @@ pub fn sources_fingerprint(
         }
         None => source,
     };
-    let st = serde_json::json!({ "job": setup.job, "machine": setup.machine });
+    // The Cut-through allowance changes no toolpath: leave it out, so setting it marks none Changed.
+    let job = setup.job.map(|j| crate::setup::JobSetup { cut_through: None, ..j });
+    let st = serde_json::json!({ "job": job, "machine": setup.machine });
     Ok(fnv_hex(&format!("{source}|{st}")))
 }
 

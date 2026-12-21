@@ -65,6 +65,10 @@ pub struct Tool {
     /// The tool library entry it came from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_name: Option<String>,
+    /// The stable id of the tool library entry it came from (names and numbers can be shared or
+    /// change): a clearing tool is found again by it at export. Absent in tools saved before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub library_id: Option<String>,
     /// The material whose cutting data its feeds and speed are, when it came from the Tool
     /// Database: a G-code export for another material takes that material's instead.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,7 @@ impl Default for Tool {
             tip_radius: 0.0,
             number: None,
             library_name: None,
+            library_id: None,
             material: None,
             power_pct: 0.0,
             passes: 0,
@@ -279,6 +284,12 @@ pub struct Operation {
     /// (`setup::check_tools` puts the operation's name in front). No brackets.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// The warning for picked shapes a toolpath left out whole because `tool` does not fit in
+/// them: `uncut` of the `of` shapes. None when every shape was cut.
+pub fn uncut_warning(uncut: usize, of: usize, tool: &Tool) -> Option<String> {
+    (uncut > 0).then(|| format!("{uncut} of {of} shape{} not cut: the {} does not fit", if of == 1 { "" } else { "s" }, tool.name()))
 }
 
 impl Operation {
@@ -702,12 +713,15 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     };
     // Loops with fewer tabs than asked (and the fewest any got), and loops with none.
     let (mut fewer, mut fewest, mut bare) = (0, usize::MAX, 0);
-    // Each outline is cut to full depth before the next. With a final pass, the passes down
-    // follow an outline `last` further from the part, and the final pass the outline itself,
-    // once at full depth. Tabs are placed on the final outline, and the passes down lift
-    // beside them.
+    // Each outline is cut to full depth before the next, a shape's holes before its outline.
+    // With a final pass, the passes down follow an outline `last` further from the part, and the
+    // final pass the outline itself, once at full depth. Tabs are placed on the final outline,
+    // and the passes down lift beside them.
     let mut passes = Vec::new();
+    // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         let finals = side_loops(region, p.side, d, p.step);
         let tabs: Vec<P2> = finals.iter().flat_map(|(ring, _)| even_tabs(ring)).collect();
         for (ring, _) in &finals {
@@ -720,31 +734,52 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         }
         let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
         let near = last + p.step + 1e-3;
-        for (ring, material_inside) in rough {
-            let ring = orient(ring, material_inside, p.direction);
-            let perimeter = ring_length(&ring);
-            let intervals = if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
-            let mut prev = 0.0;
-            for &depth in &depths {
-                let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
-                let pts = if !intervals.is_empty() && -depth < tab_top { with_tabs(pts, perimeter, &intervals) } else { pts };
-                passes.push(Pass::cut(simplify(&pts, 0.002)));
-                prev = depth;
+        // The shape's holes before its outline, so the part is still held while they are cut:
+        // the most deeply nested loops first, each level's passes down and then its final pass.
+        // A shape without holes keeps one level, and today's order, even where the cutter bridges
+        // a narrow opening and its offset has a loop inside another.
+        let nest = |l: &[(Vec<P2>, bool)]| -> Vec<usize> {
+            if region.holes.is_empty() {
+                return vec![0; l.len()];
+            }
+            let rings: Vec<Vec<P2>> = l.iter().map(|(r, _)| r.clone()).collect();
+            rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
+        };
+        let (rough_nest, final_nest) = (nest(&rough), nest(&finals));
+        let mut levels: Vec<usize> = rough_nest.iter().chain(&final_nest).copied().collect();
+        levels.sort_unstable_by(|a, b| b.cmp(a));
+        levels.dedup();
+        for level in levels {
+            for ((ring, material_inside), _) in rough.iter().zip(&rough_nest).filter(|(_, n)| **n == level) {
+                let ring = orient(ring.clone(), *material_inside, p.direction);
+                let perimeter = ring_length(&ring);
+                let intervals =
+                    if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
+                let mut prev = 0.0;
+                for &depth in &depths {
+                    let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
+                    let pts = if !intervals.is_empty() && -depth < tab_top { with_tabs(pts, perimeter, &intervals) } else { pts };
+                    passes.push(Pass::cut(simplify(&pts, 0.002)));
+                    prev = depth;
+                }
+            }
+            if last > 0.0 {
+                for ((ring, material_inside), _) in finals.iter().zip(&final_nest).filter(|(_, n)| **n == level) {
+                    let ring = orient(ring.clone(), *material_inside, p.direction);
+                    let perimeter = ring_length(&ring);
+                    let intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
+                    // Down the cleared slot beside the wall, then once round at full depth.
+                    let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
+                    let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
+                    passes.push(Pass::cut(simplify(&pts, 0.002)));
+                }
             }
         }
-        if last > 0.0 {
-            for (ring, material_inside) in finals {
-                let ring = orient(ring, material_inside, p.direction);
-                let perimeter = ring_length(&ring);
-                let intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
-                // Down the cleared slot beside the wall, then once round at full depth.
-                let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
-                let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
-                passes.push(Pass::cut(simplify(&pts, 0.002)));
-            }
+        if passes.len() == before {
+            uncut += 1;
         }
     }
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
     // No brackets: G-code comments can't hold them.
     let shapes = |n: usize| if n == 1 { "1 shape is".to_string() } else { format!("{n} shapes are") };
     if bare > 0 {
@@ -1023,10 +1058,13 @@ pub fn pocket(regions: &[Region], p: &PocketParams) -> Result<Operation, Error> 
     let depths = pass_depths(p.depth, p.tool.pass_depth);
     // Each pocket is cleared to full depth before the next; within one, depth by depth.
     let mut passes: Vec<Pass> = Vec::new();
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         let edge = inset(&region.outer, &region.holes, r + clear, p.step);
         if edge.is_empty() {
-            continue; // the tool does not fit
+            uncut += 1; // the tool does not fit
+            continue;
         }
         // What one depth cuts, in order: loops (innermost first, out to the edge) or raster runs
         // then a lap of the edge to clean the scallops off. Climb: material on the right.
@@ -1061,11 +1099,15 @@ pub fn pocket(regions: &[Region], p: &PocketParams) -> Result<Operation, Error> 
             }
             passes.extend(stay_down(&laps, -p.depth, -p.depth, 0.0, &walls, 1.5 * spacing));
         }
+        if passes.len() == before {
+            uncut += 1;
+        }
     }
     if passes.is_empty() {
         return err("pocket: the tool is too large for every selected area");
     }
-    Ok(Operation { name: "Pocket".into(), tool: p.tool.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 })
+    let warnings = uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
+    Ok(Operation { name: "Pocket".into(), tool: p.tool.clone(), passes, warnings, dwell_s: 0.0 })
 }
 
 /// One piece of a pocket's cut at one depth: an open run or a closed loop.
@@ -1295,7 +1337,9 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
     let depth = chamfer_depth(p);
     let tip_r = tool.tip_diameter / 2.0;
     let mut passes = Vec::new();
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         for d in pass_depths(depth, tool.pass_depth) {
             // The cone's flank lies on the chamfer face: the tool centre sits
             // (depth - d)·tan(θ/2) + tip radius out from the edge, on the air side.
@@ -1306,8 +1350,12 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
                 passes.push(Pass::cut(simplify(&pts, 0.002)));
             }
         }
+        if passes.len() == before {
+            uncut += 1;
+        }
     }
-    Ok(Operation { name: "Chamfer".into(), tool, passes, warnings: Vec::new(), dwell_s: 0.0 })
+    let warnings = uncut_warning(uncut, regions.len(), &tool).into_iter().collect();
+    Ok(Operation { name: "Chamfer".into(), tool, passes, warnings, dwell_s: 0.0 })
 }
 
 // ------------------------------------------------------------ V-carve ops ----
@@ -1315,6 +1363,9 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
 /// V-carve toolpath as job operations: the flat clearing (if any), then the V-bit.
 pub fn vcarve_operations(tp: &crate::Toolpath, p: &crate::Params, v_tool: &Tool, clear_tool: Option<&Tool>, name: &str) -> Vec<Operation> {
     let mut ops = Vec::new();
+    // Floors the end mill does not fit in: said on the clearing, else (none cleared at all) on
+    // the V-bit's toolpath.
+    let mut uncleared: Vec<String> = clear_tool.and_then(|ct| uncut_warning(tp.stats.uncleared, tp.stats.regions, ct)).into_iter().collect();
     if let (Some(ct), false) = (clear_tool, tp.clearing.is_empty()) {
         let passes = tp
             .clearing
@@ -1324,13 +1375,13 @@ pub fn vcarve_operations(tp: &crate::Toolpath, p: &crate::Params, v_tool: &Tool,
                 Pass::cut(std::iter::once(start).chain(moves))
             })
             .collect();
-        ops.push(Operation { name: format!("{name} - clearing"), tool: ct.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 });
+        ops.push(Operation { name: format!("{name} - clearing"), tool: ct.clone(), passes, warnings: std::mem::take(&mut uncleared), dwell_s: 0.0 });
     }
     let passes = tp.passes.iter().map(|q| Pass::cut(q.iter().copied())).collect();
     let mut vt = v_tool.clone();
     vt.kind = ToolKind::VBit;
     vt.angle_deg = p.bit_angle_deg;
-    ops.push(Operation { name: name.to_string(), tool: vt, passes, warnings: Vec::new(), dwell_s: 0.0 });
+    ops.push(Operation { name: name.to_string(), tool: vt, passes, warnings: uncleared, dwell_s: 0.0 });
     ops
 }
 

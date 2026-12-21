@@ -6,18 +6,26 @@ from this repository and released together.
 
 ## Unreleased
 
-- Fixed: editing the words of a text no longer carves only part of the new text. A toolpath made
-  from every closed shape of a text (or of its whole sketch) now follows it, and Redraw and export
-  cut every letter of the new words, as a fresh toolpath of them would. A toolpath made from only
-  some of the shapes is refused, naming it, on Redraw and export once its sketch gains or loses
-  shapes, a picked shape changes or its text's words change; it never cuts other shapes silently.
-  Such picks are saved in a form earlier builds refuse to read rather than cut part of a word.
-  Toolpaths picked by earlier builds export the same bytes while their sketch and setup are
-  unchanged, and are refused by name, on Redraw and export, once either changes; Edit opens their
-  form with the stale picks cleared. Picks of a sketch holding text made before 0.2.4 (no
-  record of what the toolpath was made from) are refused even unchanged and need picking once
-  more; Redraw changed lists them as failed. A pocket and plug kept in different forms that cut the same
-  shapes are still checked against each other.
+- Added: V-carve takes a **Clearing tool** from the Tool Database, as V-carve inlay does. A
+  numbered end mill is changed to by its T number (no load-by-hand pause), runs at its own speed
+  and feeds and clears in layers no deeper than its pass depth for the job's material and machine,
+  also after the material changes (a stepdown set on the toolpath still wins). A V-bit, ball nose or drill is refused as the clearing tool, and so is an end mill with the
+  V-bit's number. **None**, the default, keeps the diameter field, and existing V-carves export
+  the same G-code.
+- Fixed: a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile that leaves out
+  whole picked shapes because its tool doesn't fit in them now says how many, for example
+  "1 of 2 shapes not cut: the 1/4 in end mill does not fit": in its reply, in the Toolpaths
+  panel's Status (kept in the design) and as a WARNING at the top of its exported files. Before,
+  those shapes were dropped without a word. The cutting moves are unchanged, and a design whose
+  shapes are all cut exports byte for byte as before.
+- Changed: a router **Profile** of a shape with holes (a ring, a letter with counters, a plate with
+  holes) cuts each hole to full depth before the shape's outline, so the part is still held by the
+  sheet while its holes are cut. Before, the outline came first and the part could come loose
+  first. Each shape is still finished before the next, in the same order, and each loop's passes
+  (tabs, ramps, final pass) are the same moves as before, reordered. This is a deliberate change
+  in output: a design saved by an earlier build exports in the new order. Shapes without holes,
+  and every other toolpath, export byte for byte as before. Wrapped Profiles follow the same
+  order.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the
@@ -34,12 +42,35 @@ from this repository and released together.
   Z-level roughing stays a model sample or two inside it. Raster roughing clips its rows and
   checks its links. An empty boundary is refused.
   Editing the boundary sketch marks the toolpath Changed: Redraw, and export follows it.
+- Added: Job Setup's **Cut-through allowance**, how far a cut may go below the material's underside
+  (default 1 mm, or 0.04 in for a job in inches; designs from before it read as the default).
+  Export G-code now refuses, writing nothing, when an exported toolpath cuts deeper than the
+  material's thickness plus the allowance, naming each such toolpath and how far it goes. A cut
+  within the allowance exports with the program's comment as before; a filtered export is checked
+  only for the toolpaths it writes. Each side of a double-sided job is measured from its own face,
+  a two-blank inlay's plug is left to its own blank, and wrapped jobs keep their own limits.
+- Added: the Toolpaths panel's Status lists each toolpath's bed and off-material warnings against
+  the Job Setup as it is now, before export, and the toolpath commands return them in their
+  reply's `warning`. Going outside the material stays a warning.
+
 - Fixed: a relief that fills its material no longer sends the tool outside the blank at full
   depth. The default Model boundary now stops at the material when there is a Job Setup; before,
   export only added a "goes outside the material" comment. Toolpaths made earlier read as Model
   with no offset, and a model inside its material exports byte for byte as before.
 - Fixed: a Sketch machining boundary that extends beyond the material is clipped to the
   material when Job Setup is present, including after a positive boundary offset.
+- Fixed: editing the words of a text no longer carves only part of the new text. A toolpath made
+  from every closed shape of a text (or of its whole sketch) now follows it, and Redraw and export
+  cut every letter of the new words, as a fresh toolpath of them would. A toolpath made from only
+  some of the shapes is refused, naming it, on Redraw and export once its sketch gains or loses
+  shapes, a picked shape changes or its text's words change; it never cuts other shapes silently.
+  Such picks are saved in a form earlier builds refuse to read rather than cut part of a word.
+  Toolpaths picked by earlier builds export the same bytes while their sketch and setup are
+  unchanged, and are refused by name, on Redraw and export, once either changes; Edit opens their
+  form with the stale picks cleared. Picks of a sketch holding text made before 0.2.4 (no
+  record of what the toolpath was made from) are refused even unchanged and need picking once
+  more; Redraw changed lists them as failed. A pocket and plug kept in different forms that cut the same
+  shapes are still checked against each other.
 - Fixed: reordering a boundary sketch's profiles no longer silently changes the picked shapes
   in a saved 3D toolpath. If an edited multi-profile sketch cannot be matched, export asks for
   a fresh selection.

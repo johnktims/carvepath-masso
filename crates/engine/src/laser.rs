@@ -71,7 +71,7 @@ pub fn laser_tool() -> Tool {
 }
 
 /// How deep a loop sits: the number of other loops around it.
-fn depth_of(l: &[P2], loops: &[Vec<P2>]) -> usize {
+pub(crate) fn depth_of(l: &[P2], loops: &[Vec<P2>]) -> usize {
     let Some(&p) = l.first() else { return 0 };
     loops.iter().filter(|o| !std::ptr::eq(o.as_slice(), l) && o.len() > 2 && point_in_loop(p, o)).count()
 }
@@ -135,11 +135,17 @@ pub fn profile(regions: &[Region], p: &LaserParams) -> Result<Operation, Error> 
     // Every loop, oriented (the cut direction matters little to a laser; the same rule as
     // Profile's keeps drawings alike).
     let mut loops: Vec<Vec<P2>> = Vec::new();
+    // Shapes smaller than the kerf leave no loop.
+    let mut uncut = 0;
     for region in regions {
+        let before = loops.len();
         for (ring, material_inside) in ops::side_loops(region, p.side, d, p.step) {
             if ring.len() > 2 {
                 loops.push(ops::orient(ring, material_inside, ops::Direction::Climb));
             }
+        }
+        if loops.len() == before {
+            uncut += 1;
         }
     }
     if loops.is_empty() {
@@ -187,7 +193,7 @@ pub fn profile(regions: &[Region], p: &LaserParams) -> Result<Operation, Error> 
             }
         }
     }
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = ops::uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
     if bare > 0 {
         let what = if bare == 1 { "1 shape is".to_string() } else { format!("{bare} shapes are") };
         warnings.push(format!("{what} too short for a bridge and will cut free"));
