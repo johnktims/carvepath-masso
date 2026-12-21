@@ -14,7 +14,9 @@ exported files themselves:
 * a V-bit, ball nose or drill as the clearing tool, or an end mill numbered like the V-bit, is
   refused with no file;
 * clearing tool None with the diameter, and a design saved by main, export main's bytes;
-* saved, reopened and run again with its saved form, the toolpath keeps T2 and the same bytes.
+* saved, reopened and run again with its saved form, the toolpath keeps T2 and the same bytes;
+* with the job's material changed after saving, an automatic stepdown clears in T2's pass depth for
+  the new material, and a set stepdown stays as set.
 """
 import argparse
 import json
@@ -275,4 +277,33 @@ assert panel["clear_tool"]["number"] == 2 and panel["clear_tool"]["rpm"] == 1600
 ok(run([step("carvepath.v-carve", **form["params"]), export("t2-edited.zip")], src="t2.sc"))
 assert program("t2-edited.zip") == reopened, "edited with the same settings, the export changed"
 print("saved, reopened, and run again with T2: byte-identical")
+# 7. Material changed after saving: an automatic stepdown follows T2's pass depth for the new
+# material (aluminium: 0.5 mm, 12000 rpm, 1100/200), without editing the toolpath; a set stepdown
+# stays as set.
+def layers(code):
+    cut = [m for m in moves(section(code, CLEARING)) if m[0] == 1]
+    return sorted({round(m[3], 3) for m in cut if m[3] < -1e-3 and sum(1 for n in cut if abs(n[3] - m[3]) < 1e-3) > 4}, reverse=True)
+
+
+alu_job = step("carvepath.job-setup", units="mm", width="300", height="200", thickness="18", z_zero="surface",
+               xy_datum="lower_left", material="Aluminium")
+ok(run([alu_job, export("t2-alu.zip")], src="t2.sc"))
+alu = program("t2-alu.zip")
+alu_clear = section(alu, CLEARING)
+alu_layers = layers(alu)
+assert re.findall(r"^T(\d+) M6$", alu, re.M) == ["2", "9"]
+assert re.search(r"\bS12000\b", alu.split(f"( -- {CLEARING} -- )")[0].split("T2 M6")[1]), "aluminium spindle speed"
+assert {float(f) for f in re.findall(r"F(\d+\.?\d*)", alu_clear)} == {1100.0, 200.0}
+assert len(alu_layers) == 10 and alu_layers[0] >= -0.5 - 1e-3 and alu_layers[-1] == -5.0, alu_layers
+assert all(a - b <= 0.5 + 1e-3 for a, b in zip(alu_layers, alu_layers[1:])), alu_layers
+ok(run([alu_job, step("carvepath.v-carve", **form["params"]), export("t2-alu-resubmitted.zip")], src="t2.sc"))
+# Resubmitted, the clearing is the same. (The V-bit keeps the feeds typed in the saved softwood
+# form, as a resubmitted form always has; the dialog would offer aluminium's.)
+assert section(program("t2-alu-resubmitted.zip"), CLEARING) == alu_clear, "resubmitting the saved form changes the clearing"
+ok(run(setup(library="explicit") + [vcarve(clear_tool="T2", stepdown=1), export("t2-1mm.zip")], save="t2-1mm.sc"))
+ok(run([alu_job, export("t2-1mm-alu.zip")], src="t2-1mm.sc"))
+explicit = layers(program("t2-1mm-alu.zip"))
+assert len(explicit) == 5 and all(abs(a - b - 1.0) < 1e-3 for a, b in zip([0.0] + explicit, explicit)), explicit
+print(f"material changed to aluminium after saving: automatic stepdown gives {len(alu_layers)} layers of 0.5 mm at S12000 "
+      f"F1100/F200 (the same clearing as resubmitting the form); a set 1 mm stepdown stays {len(explicit)} layers")
 print("OK")

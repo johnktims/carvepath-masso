@@ -567,6 +567,21 @@ pub fn job_context(lib: &Library, setup: &crate::setup::Setup) -> (String, Strin
     (pick(&setup.material_name, &lib.materials), pick(&setup.machine_name, &lib.machines))
 }
 
+/// `tool`'s pass depth from the Tool Database for the job's material and machine, for a clearing
+/// tool whose toolpath leaves the stepdown automatic. Returns whether it changed; a tool not in the
+/// database, or with no pass depth there, keeps its own.
+pub fn pass_depth_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::Setup) -> bool {
+    let (material, machine) = job_context(lib, setup);
+    let key = tool.library_name.clone().or_else(|| tool.number.map(|n| format!("T{n}")));
+    let Some(lt) = key.and_then(|k| lib.find(&k, &machine)) else { return false };
+    let depth = lt.cutting_for(&material, &machine).pass_depth;
+    if !(depth > 0.0) || depth == tool.pass_depth {
+        return false;
+    }
+    tool.pass_depth = depth;
+    true
+}
+
 /// `tool` with the feeds and speed of the job's material, when it came from the Tool Database
 /// for another material: a toolpath made for MDF, exported for a job in hardwood, takes the
 /// hardwood feeds. A tool whose feeds are already the job material's keeps its own (an edit made

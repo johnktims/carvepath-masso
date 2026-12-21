@@ -8,8 +8,8 @@ from this repository and released together.
 
 - Added: V-carve takes a **Clearing tool** from the Tool Database, as V-carve inlay does. A
   numbered end mill is changed to by its T number (no load-by-hand pause), runs at its own speed
-  and feeds and clears in layers no deeper than its pass depth (a stepdown set on the toolpath still
-  wins). A V-bit, ball nose or drill is refused as the clearing tool, and so is an end mill with the
+  and feeds and clears in layers no deeper than its pass depth for the job's material and machine,
+  also after the material changes (a stepdown set on the toolpath still wins). A V-bit, ball nose or drill is refused as the clearing tool, and so is an end mill with the
   V-bit's number. **None**, the default, keeps the diameter field, and existing V-carves export
   the same G-code.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a

@@ -205,7 +205,9 @@ impl Kind {
 impl Kind {
     /// A V-carve's or an inlay's clearing tool from the Tool Database: its number, name, diameter,
     /// speeds and feeds, cutting in layers of its pass depth unless the toolpath sets a stepdown of
-    /// its own. A V-carve's clearing tool must not share the V-bit's number (the V-bit is set first).
+    /// its own. The toolpath's stepdown is kept as set: 0 stays automatic, so the layers follow the
+    /// tool's pass depth for the job's material and machine when it is cut (see [`clearing_params`]).
+    /// A V-carve's clearing tool must not share the V-bit's number (the V-bit is set first).
     pub fn use_library_clear_tool(&mut self, lib: &Tool) -> Result<(), Error> {
         let (whose, params, clear_tool, v_number) = match self {
             Kind::Inlay { params, clear_tool, .. } => ("an inlay's", params, clear_tool, None),
@@ -227,12 +229,11 @@ impl Kind {
             return err(format!("{} has no diameter", lib.name()));
         }
         params.flat_tool_diameter = lib.diameter;
-        if params.stepdown <= 0.0 && lib.pass_depth > 0.0 {
-            params.stepdown = lib.pass_depth;
-        }
         let mut t = lib.clone();
         t.stepover = params.stepover;
-        t.pass_depth = params.stepdown;
+        if params.stepdown > 0.0 {
+            t.pass_depth = params.stepdown;
+        }
         *clear_tool = Some(t);
         Ok(())
     }
@@ -560,6 +561,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
     };
     match &def.kind {
         Kind::Vcarve { params, v_tool, clear_tool } => {
+            let params = &clearing_params(params, clear_tool.as_ref());
             let tp = crate::vcarve(sketch, params)?;
             let mut ops = ops::vcarve_operations(&tp, params, v_tool, clear_tool.as_ref(), &def.name);
             for o in &mut ops {
@@ -598,6 +600,7 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
             err(format!("{}: a 3D toolpath is computed from its model, not a sketch", def.name))
         }
         Kind::Inlay { inlay, params, v_tool, clear_tool, part } => {
+            let params = &clearing_params(params, clear_tool.as_ref());
             // The plug's background must be cleared flat around it: uncut
             // background would stop the plug from seating in the pocket.
             if *part != InlayPart::Female && clear_tool.is_none() {
@@ -1049,11 +1052,31 @@ pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate
     let mut def = def.clone();
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
-        if let Kind::Inlay { clear_tool: Some(ct), .. } | Kind::Vcarve { clear_tool: Some(ct), .. } = &mut def.kind {
+        if let Kind::Inlay { params, clear_tool: Some(ct), .. } | Kind::Vcarve { params, clear_tool: Some(ct), .. } = &mut def.kind {
             crate::library::feeds_for_job(ct, &lib, setup);
+            // An automatic stepdown (0) clears in the tool's pass depth for this job's material and
+            // machine, not the one it had when the toolpath was made.
+            if params.stepdown <= 0.0 {
+                crate::library::pass_depth_for_job(ct, &lib, setup);
+            }
         }
     }
     def
+}
+
+/// Whether `tool` came from the Tool Database (a hand-set clearing tool has neither).
+fn from_library(tool: &Tool) -> bool {
+    tool.number.is_some() || tool.library_name.is_some()
+}
+
+/// The settings a V-carve's or an inlay's clearing is cut with: an automatic stepdown (0) with a
+/// Tool Database clearing tool takes that tool's pass depth. A set stepdown, and a hand-set
+/// clearing tool, are used as they are.
+pub fn clearing_params(params: &Params, clear_tool: Option<&Tool>) -> Params {
+    match clear_tool {
+        Some(ct) if params.stepdown <= 0.0 && from_library(ct) && ct.pass_depth > 0.0 => Params { stepdown: ct.pass_depth, ..*params },
+        _ => *params,
+    }
 }
 
 /// One toolpath's operations, rebuilt from the design as it is now, as the exporter writes them:
