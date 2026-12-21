@@ -1115,6 +1115,92 @@ fn a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for() 
     assert_eq!((levels.len(), rpm), (5, alu.rpm), "{levels:?}");
 }
 
+/// The fixture V-carve (90 degree T9, 5 mm deep, automatic stepdown unless `stepdown`) with
+/// `clear` as its clearing tool.
+fn panel_vcarve(v: Tool, clear: &Tool, stepdown: f64) -> ToolpathDef {
+    let params = Params { bit_angle_deg: 90.0, max_depth: 5.0, stepdown, ..Params::default() };
+    let mut kind = Kind::Vcarve { params, v_tool: v, clear_tool: None };
+    kind.use_library_clear_tool(clear).unwrap();
+    ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), profiles: Vec::new(), curves: Vec::new(), drawn: None, form: None, kind }
+}
+
+/// The clearing operation's tool and its layers, top down, as exported for `setup`.
+fn exported_clearing(def: &ToolpathDef, lib: &carvepath_engine::library::Library, setup: &carvepath_engine::setup::Setup) -> (Tool, Vec<f64>) {
+    let meta = serde_json::json!({ carvepath_engine::library::DESIGN_KEY: carvepath_engine::library::copy_value("shop", lib) });
+    let ops = compute(&with_job_feeds(def, &meta, setup), &panel()).unwrap();
+    let (mut levels, _) = clearing_levels(&ops, "Panel");
+    levels.sort_by(|a, b| b.total_cmp(a));
+    (ops.iter().find(|o| o.name.contains("clearing")).unwrap().tool.clone(), levels)
+}
+
+#[test]
+fn a_clearing_tool_is_found_by_its_library_id_not_a_shared_name() {
+    use carvepath_engine::setup::Setup;
+    // T1 renamed like T2, T1's softwood passes 3.2 mm and T2's 0.5 mm.
+    let mut lib = carvepath_engine::library::starter();
+    let machine = lib.machines[0].clone();
+    let (t1, t2) = (lib.find("T1", &machine).unwrap().id.clone(), lib.find("T2", &machine).unwrap().id.clone());
+    let name = lib.find_mut(&t2).unwrap().name.clone();
+    for (id, depth) in [(&t1, 3.2), (&t2, 0.5)] {
+        let t = lib.find_mut(id).unwrap();
+        t.name = name.clone();
+        t.cutting.iter_mut().filter(|c| c.material == "Softwood").for_each(|c| c.pass_depth = depth);
+    }
+    let soft = lib.find_mut(&t2).unwrap().tool_for("Softwood", &machine);
+    assert_eq!((soft.number, soft.pass_depth, soft.library_id.as_deref()), (Some(2), 0.5, Some(t2.as_str())));
+    let v = lib.find("T9", &machine).unwrap().tool_for("Softwood", &machine);
+    let setup = Setup { material_name: Some("Softwood".into()), library: Some("shop".into()), ..Setup::default() };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &setup);
+    assert_eq!((tool.number, tool.pass_depth, levels.len()), (Some(2), 0.5, 10), "{levels:?}");
+    // Saved before ids were kept: its name and number together still find T2.
+    let legacy = Tool { library_id: None, ..soft.clone() };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v, &legacy, 0.0), &lib, &setup);
+    assert_eq!((tool.number, tool.pass_depth, levels.len()), (Some(2), 0.5, 10), "{levels:?}");
+}
+
+#[test]
+fn a_clearing_tool_takes_its_number_and_cutting_row_from_the_job_s_machine() {
+    use carvepath_engine::library::{Cutting, Number};
+    use carvepath_engine::setup::Setup;
+    // A second machine where T2 is T22, with its own softwood row.
+    let mut lib = carvepath_engine::library::starter();
+    let first = lib.machines[0].clone();
+    lib.machines.push("Second".into());
+    let t2 = lib.find("T2", &first).unwrap().id.clone();
+    let entry = lib.find_mut(&t2).unwrap();
+    entry.numbers.push(Number { machine: "Second".into(), number: 22 });
+    entry.cutting.push(Cutting {
+        material: "Softwood".into(),
+        machine: "Second".into(),
+        pass_depth: 0.5,
+        stepover: 0.4,
+        rpm: 12000.0,
+        feed: 1100.0,
+        plunge_feed: 200.0,
+        ..Cutting::default()
+    });
+    let soft = lib.find_mut(&t2).unwrap().tool_for("Softwood", &first);
+    let v = lib.find("T9", &first).unwrap().tool_for("Softwood", &first);
+    let on = |machine: &str| Setup {
+        material_name: Some("Softwood".into()),
+        machine_name: Some(machine.into()),
+        library: Some("shop".into()),
+        ..Setup::default()
+    };
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &on(&first));
+    assert_eq!((tool.number, tool.rpm, tool.feed, tool.plunge_feed, levels.len()), (Some(2), 16000.0, 3660.0, 1000.0, 2));
+    // Switched to Second without editing: T22 with Second's speed, feeds and passes, together.
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 0.0), &lib, &on("Second"));
+    assert_eq!((tool.number, tool.rpm, tool.feed, tool.plunge_feed, levels.len()), (Some(22), 12000.0, 1100.0, 200.0, 10));
+    // A set stepdown keeps its layers there.
+    let (tool, levels) = exported_clearing(&panel_vcarve(v.clone(), &soft, 1.0), &lib, &on("Second"));
+    assert_eq!((tool.number, levels.len()), (Some(22), 5));
+    // Not numbered on the job's machine: no stale number from the other one.
+    lib.find_mut(&t2).unwrap().numbers.retain(|n| n.machine != "Second");
+    let (tool, _) = exported_clearing(&panel_vcarve(v, &soft, 0.0), &lib, &on("Second"));
+    assert_eq!(tool.number, None);
+}
+
 #[test]
 fn gap_settings_convert_to_and_from_the_start_and_plug_depths() {
     let ip = InlayParams::from_gaps(5.0, 0.4, 1.2, 6.0);

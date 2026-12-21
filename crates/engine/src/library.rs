@@ -164,6 +164,7 @@ impl LibTool {
             stepover: c.stepover,
             number: self.number_on(machine),
             library_name: Some(self.name.clone()),
+            library_id: Some(self.id.clone()),
             material: Some(material.to_string()),
             power_pct: c.power_pct,
             passes: c.passes,
@@ -567,19 +568,42 @@ pub fn job_context(lib: &Library, setup: &crate::setup::Setup) -> (String, Strin
     (pick(&setup.material_name, &lib.materials), pick(&setup.machine_name, &lib.machines))
 }
 
-/// `tool`'s pass depth from the Tool Database for the job's material and machine, for a clearing
-/// tool whose toolpath leaves the stepdown automatic. Returns whether it changed; a tool not in the
-/// database, or with no pass depth there, keeps its own.
-pub fn pass_depth_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::Setup) -> bool {
-    let (material, machine) = job_context(lib, setup);
-    let key = tool.library_name.clone().or_else(|| tool.number.map(|n| format!("T{n}")));
-    let Some(lt) = key.and_then(|k| lib.find(&k, &machine)) else { return false };
-    let depth = lt.cutting_for(&material, &machine).pass_depth;
-    if !(depth > 0.0) || depth == tool.pass_depth {
-        return false;
+/// The library entry a saved tool came from: by its stable id; for tools saved before ids were
+/// kept, by its name together with its number (names may be shared), then by name, then number.
+pub fn entry_for<'a>(tool: &Tool, lib: &'a Library, machine: &str) -> Option<&'a LibTool> {
+    if let Some(id) = &tool.library_id {
+        return lib.tools().map(|(_, t)| t).find(|t| &t.id == id);
     }
-    tool.pass_depth = depth;
-    true
+    let named = |t: &&LibTool| tool.library_name.as_ref().is_some_and(|n| t.name.eq_ignore_ascii_case(n));
+    let numbered = |t: &&LibTool| tool.number.is_some_and(|n| t.numbers.iter().any(|x| x.number == n));
+    let tools = || lib.tools().map(|(_, t)| t);
+    tools()
+        .find(|t| named(t) && numbered(t))
+        .or_else(|| tools().find(named))
+        .or_else(|| tool.number.and_then(|n| tools().find(|t| t.number_on(machine) == Some(n))))
+}
+
+/// A V-carve's or an inlay's Tool Database clearing tool as the job cuts it now: its entry's
+/// number on the job's machine with that machine's and the job material's speed, feeds and (with
+/// `automatic` stepdown) pass depth, all from one cutting row. Its size stays as the toolpath was
+/// planned. A tool not numbered on this machine loses its number (loaded by hand rather than
+/// changing to another machine's cutter). Returns whether it changed; a tool not in the database
+/// is left alone.
+pub fn clear_tool_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::Setup, automatic: bool) -> bool {
+    let (material, machine) = job_context(lib, setup);
+    let Some(lt) = entry_for(tool, lib, &machine) else { return false };
+    let c = lt.cutting_for(&material, &machine);
+    let before = (tool.number, tool.rpm, tool.feed, tool.plunge_feed, tool.pass_depth, tool.material.clone());
+    tool.number = lt.number_on(&machine);
+    tool.library_name = Some(lt.name.clone());
+    tool.rpm = c.rpm;
+    tool.feed = c.feed;
+    tool.plunge_feed = c.plunge_feed;
+    if automatic && c.pass_depth > 0.0 {
+        tool.pass_depth = c.pass_depth;
+    }
+    tool.material = Some(material);
+    before != (tool.number, tool.rpm, tool.feed, tool.plunge_feed, tool.pass_depth, tool.material.clone())
 }
 
 /// `tool` with the feeds and speed of the job's material, when it came from the Tool Database

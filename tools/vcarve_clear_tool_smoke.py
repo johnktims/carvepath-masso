@@ -16,7 +16,10 @@ exported files themselves:
 * clearing tool None with the diameter, and a design saved by main, export main's bytes;
 * saved, reopened and run again with its saved form, the toolpath keeps T2 and the same bytes;
 * with the job's material changed after saving, an automatic stepdown clears in T2's pass depth for
-  the new material, and a set stepdown stays as set.
+  the new material, and a set stepdown stays as set;
+* the clearing tool is found by its library id when another tool shares its name, and on another
+  machine takes that machine's number and cutting row together, refused if that number is the
+  V-bit's.
 """
 import argparse
 import json
@@ -250,19 +253,24 @@ for why, tool in refusals.items():
     print(f"refused, no file: {why}: {(r.stdout + r.stderr).strip().splitlines()[-1][:180]}")
 
 
-# An end mill numbered T9 like the V-bit: the form refuses it (engine test), and a design whose
-# clearing tool is T9 anyway (its Tool Database renumbered after it was made) is refused at export.
+# An end mill numbered T9 like the V-bit: the form refuses it (engine test); and T2 renumbered 9
+# in the design's Tool Database after the toolpath was made is refused at export, as the job
+# would cut it.
 def saved_job(design):
     with zipfile.ZipFile(scratch / design) as z:
         return json.loads(z.read("document.json"))["metadata"]["org.carvepath.job"]
 
 
-clash = saved_job("t2.sc")
-next(t for t in clash["toolpaths"] if t["name"] == "Panel")["clear_tool"]["number"] = 9
-ok(run([step("document.metadata.set", values={"org.carvepath.job": clash})], src="t2.sc", save="clash.sc"))
+with zipfile.ZipFile(scratch / "t2.sc") as z:
+    tools_copy = json.loads(z.read("document.json"))["metadata"]["org.carvepath.tools"]
+for t in (t for g in tools_copy["database"]["groups"] for t in g["tools"]):
+    for n in t["numbers"]:
+        if n["number"] == 2:
+            n["number"] = 9
+ok(run([step("document.metadata.set", values={"org.carvepath.tools": tools_copy})], src="t2.sc", save="clash.sc"))
 r = run([export("refused.zip")], src="clash.sc")
-assert r.returncode and not (scratch / "refused.zip").exists() and "different cutters" in r.stdout + r.stderr, r.stdout[-800:]
-print(f"refused, no file: an end mill numbered T9 like the V-bit: {(r.stdout + r.stderr).strip().splitlines()[-1][:220]}")
+assert r.returncode and not (scratch / "refused.zip").exists() and "same T9" in r.stdout + r.stderr, r.stdout[-800:]
+print(f"refused, no file: T2 renumbered T9 like the V-bit: {(r.stdout + r.stderr).strip().splitlines()[-1][:220]}")
 
 # 6. Saved and reopened: the same bytes (but the title, the design's name); the saved form names
 # T2, and run again it gives the same file.
@@ -306,4 +314,62 @@ explicit = layers(program("t2-1mm-alu.zip"))
 assert len(explicit) == 5 and all(abs(a - b - 1.0) < 1e-3 for a, b in zip([0.0] + explicit, explicit)), explicit
 print(f"material changed to aluminium after saving: automatic stepdown gives {len(alu_layers)} layers of 0.5 mm at S12000 "
       f"F1100/F200 (the same clearing as resubmitting the form); a set 1 mm stepdown stays {len(explicit)} layers")
+# 8. A clearing tool is found by its library id: with T1 renamed like T2 (T1's softwood passes
+# 3.2 mm, T2's 0.5 mm), T2 still clears in 0.5 mm layers, from the first export.
+def tools_named(library):
+    return [t for g in library["groups"] for t in g["tools"]]
+
+
+def softwood(tool, depth):
+    for c in tool["cutting"]:
+        if c["material"] == "Softwood":
+            c["pass_depth"] = depth
+
+
+dupes = json.loads((scratch / "library" / "smoke.json").read_text())
+by_number = {n["number"]: t for t in tools_named(dupes) for n in t["numbers"]}
+by_number[1]["name"] = by_number[2]["name"]
+softwood(by_number[1], 3.2)
+softwood(by_number[2], 0.5)
+(scratch / "library" / "dupes.json").write_text(json.dumps(dupes))
+ok(run(setup(library="dupes") + [vcarve(clear_tool="T2"), export("dupes.zip")]))
+dupe = program("dupes.zip")
+dupe_layers = layers(dupe)
+assert re.findall(r"^T(\d+) M6$", dupe, re.M) == ["2", "9"] and len(dupe_layers) == 10, dupe_layers
+print(f"T1 named like T2: T2 still clears in {len(dupe_layers)} layers of 0.5 mm")
+
+
+# 9. Switched to another machine in the saved design's own database (T2 is T22 there, with its own
+# softwood row): the clearing changes to T22 with that machine's speed, feeds and passes together.
+# Numbered 9 there, like the V-bit, it is refused with no file.
+def on_second(number):
+    meta = design_meta("t2.sc")
+    db = meta["org.carvepath.tools"]["database"]
+    db["machines"].append("Second")
+    t2 = next(t for t in tools_named(db) if any(n["number"] == 2 for n in t["numbers"]))
+    t2["numbers"].append({"machine": "Second", "number": number})
+    t2["cutting"].append({"material": "Softwood", "machine": "Second", "pass_depth": 0.5, "stepover": 0.4, "rpm": 12000,
+                          "feed": 1100, "plunge_feed": 200})
+    meta["org.carvepath.setup"]["machine_name"] = "Second"
+    saved = f"second-{number}.sc"
+    ok(run([step("document.metadata.set", values={k: meta[k] for k in ("org.carvepath.tools", "org.carvepath.setup")})],
+           src="t2.sc", save=saved))
+    return saved
+
+
+def design_meta(design):
+    with zipfile.ZipFile(scratch / design) as z:
+        return json.loads(z.read("document.json"))["metadata"]
+
+
+ok(run([export("second.zip")], src=on_second(22)))
+second = program("second.zip")
+second_layers = layers(second)
+assert re.findall(r"^T(\d+) M6$", second, re.M) == ["22", "9"], re.findall(r"^T(\d+) M6$", second, re.M)
+assert re.search(r"\bS12000\b", second.split(f"( -- {CLEARING} -- )")[0].split("T22 M6")[1])
+assert {float(f) for f in re.findall(r"F(\d+\.?\d*)", section(second, CLEARING))} == {1100.0, 200.0}
+assert len(second_layers) == 10, second_layers
+r = run([export("refused.zip")], src=on_second(9))
+assert r.returncode and not (scratch / "refused.zip").exists() and "same T9" in r.stdout + r.stderr, r.stdout[-800:]
+print(f"machine Second: T22 M6, S12000, F1100/F200, {len(second_layers)} layers; numbered T9 there: refused, no file")
 print("OK")

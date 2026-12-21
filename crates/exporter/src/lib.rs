@@ -262,7 +262,8 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             wrapped_engrave_settings(def)?;
             wrapped_engrave_sketch(def)?;
         }
-        inlay_tool_numbers(def, setup)?;
+        // Checked as the job will cut them: a clearing tool's number is its number on this machine.
+        inlay_tool_numbers(&carvepath_engine::job::with_job_feeds(def, meta, setup), setup)?;
         let (o, side) = carvepath_engine::job::rebuild(def, meta, setup, &mut models, |cmd, params| {
             run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
         })
@@ -1171,6 +1172,36 @@ mod tests {
         // Without a numbered clearing tool a V-carve exports as it always did.
         assert!(inlay_tool_numbers(&def(Some(0), None), &setup).is_ok());
         assert!(inlay_tool_numbers(&def(Some(0), Some(None)), &setup).is_ok());
+    }
+
+    #[test]
+    fn a_vcarve_clearing_number_is_checked_on_the_job_s_machine() {
+        use carvepath_engine::job::{ToolpathDef, with_job_feeds};
+        use carvepath_engine::library::{DESIGN_KEY, Number, copy_value, starter};
+        // On machine Second the clearing end mill (T2 on the first) is numbered 9, like the V-bit.
+        let mut lib = starter();
+        let first = lib.machines[0].clone();
+        lib.machines.push("Second".into());
+        let t2 = lib.find("T2", &first).unwrap().id.clone();
+        lib.find_mut(&t2).unwrap().numbers.push(Number { machine: "Second".into(), number: 9 });
+        let clear = lib.find_mut(&t2).unwrap().tool_for("Softwood", &first);
+        let v = lib.find("T9", &first).unwrap().tool_for("Softwood", &first);
+        let meta = json!({ DESIGN_KEY: copy_value("shop", &lib) });
+        let mut kind = Kind::Vcarve { params: Default::default(), v_tool: v, clear_tool: None };
+        kind.use_library_clear_tool(&clear).unwrap();
+        let def = ToolpathDef { name: "Panel".into(), sketch: "Panel".into(), drawn: None, form: None, profiles: vec![0], curves: vec![], kind };
+        let setup = |machine: &str| Setup {
+            machine: Some(carvepath_engine::setup::MachineSetup { dialect: Dialect::Masso, ..Default::default() }),
+            material_name: Some("Softwood".into()),
+            machine_name: Some(machine.into()),
+            library: Some("shop".into()),
+            ..Default::default()
+        };
+        assert!(inlay_tool_numbers(&with_job_feeds(&def, &meta, &setup(&first)), &setup(&first)).is_ok());
+        let second = setup("Second");
+        assert!(inlay_tool_numbers(&def, &second).is_ok(), "as saved, T2 and T9 differ");
+        let e = inlay_tool_numbers(&with_job_feeds(&def, &meta, &second), &second).unwrap_err();
+        assert!(error_text(&e).contains("same T9"), "{}", error_text(&e));
     }
 
     #[test]

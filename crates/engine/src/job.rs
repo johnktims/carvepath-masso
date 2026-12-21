@@ -1053,12 +1053,9 @@ pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
         if let Kind::Inlay { params, clear_tool: Some(ct), .. } | Kind::Vcarve { params, clear_tool: Some(ct), .. } = &mut def.kind {
-            crate::library::feeds_for_job(ct, &lib, setup);
-            // An automatic stepdown (0) clears in the tool's pass depth for this job's material and
-            // machine, not the one it had when the toolpath was made.
-            if params.stepdown <= 0.0 {
-                crate::library::pass_depth_for_job(ct, &lib, setup);
-            }
+            // The clearing tool's number, speed, feeds and (automatic stepdown: 0) pass depth for
+            // this job's material and machine, not the ones it had when the toolpath was made.
+            crate::library::clear_tool_for_job(ct, &lib, setup, params.stepdown <= 0.0);
         }
     }
     def
