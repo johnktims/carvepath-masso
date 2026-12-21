@@ -1048,17 +1048,21 @@ pub type Models = std::collections::HashMap<String, crate::relief::Heightmap>;
 
 /// `def` with its Tool Database tool's feeds and speed for the job's material (see
 /// [`crate::library::feeds_for_job`]), from the design's copy of its database.
-pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate::setup::Setup) -> ToolpathDef {
+pub fn with_job_feeds(def: &ToolpathDef, meta: &serde_json::Value, setup: &crate::setup::Setup) -> Result<ToolpathDef, Error> {
     let mut def = def.clone();
     if let Some(lib) = crate::library::design_library(meta, setup) {
         crate::library::feeds_for_job(def.kind.tool_mut(), &lib, setup);
         if let Kind::Inlay { params, clear_tool: Some(ct), .. } | Kind::Vcarve { params, clear_tool: Some(ct), .. } = &mut def.kind {
-            // The clearing tool's number, speed, feeds and (automatic stepdown: 0) pass depth for
-            // this job's material and machine, not the ones it had when the toolpath was made.
-            crate::library::clear_tool_for_job(ct, &lib, setup, params.stepdown <= 0.0);
+            // The clearing tool's shape, number, speed, feeds and (automatic stepdown: 0) pass
+            // depth for this job's material and machine, not the ones it had when the toolpath was
+            // made; the clearing is planned for its diameter now.
+            crate::library::clear_tool_for_job(ct, &lib, setup, params.stepdown <= 0.0).map_err(|e| Error(format!("{}: {}", def.name, e.0)))?;
+            if from_library(ct) {
+                params.flat_tool_diameter = ct.diameter;
+            }
         }
     }
-    def
+    Ok(def)
 }
 
 /// Whether `tool` came from the Tool Database (a hand-set clearing tool has neither).
@@ -1090,7 +1094,7 @@ pub fn rebuild(
 ) -> Result<(Vec<Operation>, crate::setup::Side), Error> {
     use crate::setup::Side;
     let detail = setup.job.map_or(1.0, |j| j.resolution.detail());
-    let def = &with_model_gap(&with_detail(&with_job_feeds(def, meta, setup), detail), setup);
+    let def = &with_model_gap(&with_detail(&with_job_feeds(def, meta, setup)?, detail), setup);
     if matches!(def.kind, Kind::Rounding(_) | Kind::RotaryRelief(_)) {
         return err("this stock-aware rotary path is rebuilt by its dedicated post");
     }

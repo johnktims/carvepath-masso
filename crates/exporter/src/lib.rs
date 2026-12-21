@@ -263,7 +263,8 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             wrapped_engrave_sketch(def)?;
         }
         // Checked as the job will cut them: a clearing tool's number is its number on this machine.
-        inlay_tool_numbers(&carvepath_engine::job::with_job_feeds(def, meta, setup), setup)?;
+        let resolved = carvepath_engine::job::with_job_feeds(def, meta, setup).map_err(|e| bad("toolpaths", e.0))?;
+        inlay_tool_numbers(&resolved, setup)?;
         let (o, side) = carvepath_engine::job::rebuild(def, meta, setup, &mut models, |cmd, params| {
             run(cmd, params).map_err(|e| carvepath_engine::Error(format!("{cmd}: {}", error_text(&e))))
         })
@@ -578,7 +579,7 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
         }
         let _ = split_of(options)?;
         let title = format!("Carvepath: {}", def.name);
-        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup);
+        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup).map_err(|e| bad("toolpaths", e.0))?;
         let Kind::Rounding(params) = adjusted.kind else {
             return Err(bad("toolpaths", "the saved operation is not square-stock rounding"));
         };
@@ -596,7 +597,7 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
             return Err(bad("toolpaths", "rotary relief export must select the saved finishing operation"));
         }
         let _ = split_of(options)?;
-        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup);
+        let adjusted = carvepath_engine::job::with_job_feeds(def, &st.meta, setup).map_err(|e| bad("toolpaths", e.0))?;
         let Kind::RotaryRelief(params) = adjusted.kind else {
             return Err(bad("toolpaths", "saved operation is not rotary relief"));
         };
@@ -1197,10 +1198,10 @@ mod tests {
             library: Some("shop".into()),
             ..Default::default()
         };
-        assert!(inlay_tool_numbers(&with_job_feeds(&def, &meta, &setup(&first)), &setup(&first)).is_ok());
+        assert!(inlay_tool_numbers(&with_job_feeds(&def, &meta, &setup(&first)).unwrap(), &setup(&first)).is_ok());
         let second = setup("Second");
         assert!(inlay_tool_numbers(&def, &second).is_ok(), "as saved, T2 and T9 differ");
-        let e = inlay_tool_numbers(&with_job_feeds(&def, &meta, &second), &second).unwrap_err();
+        let e = inlay_tool_numbers(&with_job_feeds(&def, &meta, &second).unwrap(), &second).unwrap_err();
         assert!(error_text(&e).contains("same T9"), "{}", error_text(&e));
     }
 

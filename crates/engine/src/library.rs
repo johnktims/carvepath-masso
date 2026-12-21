@@ -569,31 +569,56 @@ pub fn job_context(lib: &Library, setup: &crate::setup::Setup) -> (String, Strin
 }
 
 /// The library entry a saved tool came from: by its stable id; for tools saved before ids were
-/// kept, by its name together with its number (names may be shared), then by name, then number.
-pub fn entry_for<'a>(tool: &Tool, lib: &'a Library, machine: &str) -> Option<&'a LibTool> {
+/// kept, by its name together with its number (names may be shared), then by name. (Never by
+/// number alone: another cutter may have taken it.)
+pub fn entry_for<'a>(tool: &Tool, lib: &'a Library) -> Option<&'a LibTool> {
     if let Some(id) = &tool.library_id {
         return lib.tools().map(|(_, t)| t).find(|t| &t.id == id);
     }
     let named = |t: &&LibTool| tool.library_name.as_ref().is_some_and(|n| t.name.eq_ignore_ascii_case(n));
     let numbered = |t: &&LibTool| tool.number.is_some_and(|n| t.numbers.iter().any(|x| x.number == n));
     let tools = || lib.tools().map(|(_, t)| t);
-    tools()
-        .find(|t| named(t) && numbered(t))
-        .or_else(|| tools().find(named))
-        .or_else(|| tool.number.and_then(|n| tools().find(|t| t.number_on(machine) == Some(n))))
+    tools().find(|t| named(t) && numbered(t)).or_else(|| tools().find(named))
 }
 
 /// A V-carve's or an inlay's Tool Database clearing tool as the job cuts it now: its entry's
-/// number on the job's machine with that machine's and the job material's speed, feeds and (with
-/// `automatic` stepdown) pass depth, all from one cutting row. Its size stays as the toolpath was
-/// planned. A tool not numbered on this machine loses its number (loaded by hand rather than
-/// changing to another machine's cutter). Returns whether it changed; a tool not in the database
-/// is left alone.
-pub fn clear_tool_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::Setup, automatic: bool) -> bool {
+/// shape, its number on the job's machine, and that machine's and the job material's speed, feeds
+/// and (with `automatic` stepdown) pass depth, all from one cutting row. A tool not numbered on
+/// this machine loses its number (loaded by hand rather than changing to another machine's
+/// cutter). Refused when its entry is no longer a flat end mill, or (saved with an id) is gone
+/// from the database, so no stale number is sent. A tool saved without an id and not found is left
+/// alone. The caller replans the clearing for a changed diameter.
+pub fn clear_tool_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::Setup, automatic: bool) -> Result<(), crate::Error> {
     let (material, machine) = job_context(lib, setup);
-    let Some(lt) = entry_for(tool, lib, &machine) else { return false };
+    let saved = match (tool.number, &tool.library_name) {
+        (Some(n), Some(name)) => format!("T{n} - {name}"),
+        (None, Some(name)) => name.clone(),
+        (Some(n), None) => format!("T{n}"),
+        (None, None) => "its clearing end mill".into(),
+    };
+    let Some(lt) = entry_for(tool, lib) else {
+        if tool.library_id.is_some() {
+            return crate::err(format!(
+                "its clearing tool {saved} is no longer in the Tool Database: edit the toolpath and pick its clearing tool again"
+            ));
+        }
+        return Ok(());
+    };
+    let g = &lt.geometry;
+    if g.kind != ToolKind::EndMill {
+        return crate::err(format!(
+            "its clearing tool {saved} is now a {:?} ({}) in the Tool Database; the clearing tool must be a flat end mill: edit the toolpath and pick one",
+            g.kind, lt.name
+        ));
+    }
+    if !(g.diameter > 0.0) {
+        return crate::err(format!("its clearing tool {} has no diameter in the Tool Database", lt.name));
+    }
     let c = lt.cutting_for(&material, &machine);
-    let before = (tool.number, tool.rpm, tool.feed, tool.plunge_feed, tool.pass_depth, tool.material.clone());
+    tool.kind = g.kind;
+    tool.diameter = g.diameter;
+    tool.flutes = g.flutes;
+    tool.flute_length = g.flute_length;
     tool.number = lt.number_on(&machine);
     tool.library_name = Some(lt.name.clone());
     tool.rpm = c.rpm;
@@ -603,7 +628,7 @@ pub fn clear_tool_for_job(tool: &mut Tool, lib: &Library, setup: &crate::setup::
         tool.pass_depth = c.pass_depth;
     }
     tool.material = Some(material);
-    before != (tool.number, tool.rpm, tool.feed, tool.plunge_feed, tool.pass_depth, tool.material.clone())
+    Ok(())
 }
 
 /// `tool` with the feeds and speed of the job's material, when it came from the Tool Database

@@ -1096,7 +1096,7 @@ fn a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for() 
     };
     let sketch = panel();
     let layers = |def: &ToolpathDef, material: &str| {
-        let ops = compute(&with_job_feeds(def, &meta, &setup(material)), &sketch).unwrap();
+        let ops = compute(&with_job_feeds(def, &meta, &setup(material)).unwrap(), &sketch).unwrap();
         let clearing = ops.iter().find(|o| o.name.contains("clearing")).unwrap();
         let (mut levels, _) = clearing_levels(&ops, "Panel");
         levels.sort_by(|a, b| b.total_cmp(a));
@@ -1127,7 +1127,7 @@ fn panel_vcarve(v: Tool, clear: &Tool, stepdown: f64) -> ToolpathDef {
 /// The clearing operation's tool and its layers, top down, as exported for `setup`.
 fn exported_clearing(def: &ToolpathDef, lib: &carvepath_engine::library::Library, setup: &carvepath_engine::setup::Setup) -> (Tool, Vec<f64>) {
     let meta = serde_json::json!({ carvepath_engine::library::DESIGN_KEY: carvepath_engine::library::copy_value("shop", lib) });
-    let ops = compute(&with_job_feeds(def, &meta, setup), &panel()).unwrap();
+    let ops = compute(&with_job_feeds(def, &meta, setup).unwrap(), &panel()).unwrap();
     let (mut levels, _) = clearing_levels(&ops, "Panel");
     levels.sort_by(|a, b| b.total_cmp(a));
     (ops.iter().find(|o| o.name.contains("clearing")).unwrap().tool.clone(), levels)
@@ -1199,6 +1199,67 @@ fn a_clearing_tool_takes_its_number_and_cutting_row_from_the_job_s_machine() {
     lib.find_mut(&t2).unwrap().numbers.retain(|n| n.machine != "Second");
     let (tool, _) = exported_clearing(&panel_vcarve(v, &soft, 0.0), &lib, &on("Second"));
     assert_eq!(tool.number, None);
+}
+
+#[test]
+fn a_saved_clearing_tool_edited_in_the_tool_database_is_refused_or_replanned() {
+    use carvepath_engine::library::{DESIGN_KEY, Library, copy_value, starter};
+    use carvepath_engine::setup::Setup;
+    let lib = starter();
+    let machine = lib.machines[0].clone();
+    let t2 = lib.find("T2", &machine).unwrap().id.clone();
+    let soft = lib.find("T2", &machine).unwrap().tool_for("Softwood", &machine);
+    let v = lib.find("T9", &machine).unwrap().tool_for("Softwood", &machine);
+    let def = panel_vcarve(v, &soft, 0.0);
+    let setup = Setup { material_name: Some("Softwood".into()), library: Some("shop".into()), ..Setup::default() };
+    let export = |lib: &Library| with_job_feeds(&def, &serde_json::json!({ DESIGN_KEY: copy_value("shop", lib) }), &setup);
+    let edited = |edit: &dyn Fn(&mut Library)| {
+        let mut l = lib.clone();
+        edit(&mut l);
+        l
+    };
+    // T2's entry made a ball nose (same id, renamed, renumbered T22): refused, not sent as T22.
+    let ball = edited(&|l| {
+        let t = l.find_mut(&t2).unwrap();
+        t.geometry.kind = ToolKind::BallNose;
+        t.name = "Ball nose".into();
+        t.numbers[0].number = 22;
+    });
+    let e = export(&ball).unwrap_err().0;
+    assert!(e.starts_with("Panel: ") && e.contains("BallNose") && e.contains("flat end mill"), "{e}");
+    // T2's entry deleted and its number given to the T4 ball nose: refused, no stale T2.
+    let gone = edited(&|l| {
+        for g in &mut l.groups {
+            g.tools.retain(|t| t.id != t2);
+        }
+        let t4 = l.find("T4", &machine).unwrap().id.clone();
+        l.find_mut(&t4).unwrap().numbers[0].number = 2;
+    });
+    let e = export(&gone).unwrap_err().0;
+    assert!(e.contains("no longer in the Tool Database"), "{e}");
+    // T2's diameter changed to 10 mm: the clearing is planned for 10 mm.
+    let wide = edited(&|l| l.find_mut(&t2).unwrap().geometry.diameter = 10.0);
+    let resolved = export(&wide).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(ct), .. } = &resolved.kind else { panic!() };
+    assert_eq!((params.flat_tool_diameter, ct.diameter), (10.0, 10.0));
+    let ops = compute(&resolved, &panel()).unwrap();
+    let clearing = ops.iter().find(|o| o.name.contains("clearing")).unwrap();
+    assert_eq!(clearing.tool.diameter, 10.0);
+    let x_min = |ops: &[Operation]| {
+        ops.iter()
+            .filter(|o| o.name.contains("clearing"))
+            .flat_map(|o| o.passes.iter())
+            .flat_map(|p| p.moves.iter())
+            .map(|m| m.to[0])
+            .fold(f64::MAX, f64::min)
+    };
+    let before = compute(&export(&lib).unwrap(), &panel()).unwrap();
+    // The outermost lap's centre sits a tool radius inside the floor: 5 mm, not 3.175 mm.
+    assert!((x_min(&ops) - x_min(&before) - (5.0 - 3.175)).abs() < 1e-3, "{} {}", x_min(&ops), x_min(&before));
+    // Unedited, the saved tool exports as it was made.
+    let same = export(&lib).unwrap();
+    let Kind::Vcarve { params, clear_tool: Some(ct), .. } = &same.kind else { panic!() };
+    assert_eq!((params.flat_tool_diameter, ct.number, ct.diameter), (6.35, Some(2), 6.35));
 }
 
 #[test]

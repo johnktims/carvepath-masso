@@ -19,7 +19,9 @@ exported files themselves:
   the new material, and a set stepdown stays as set;
 * the clearing tool is found by its library id when another tool shares its name, and on another
   machine takes that machine's number and cutting row together, refused if that number is the
-  V-bit's.
+  V-bit's;
+* edited in the database after the toolpath was made, a clearing tool that is no longer a flat end
+  mill, or is gone, is refused with no file; one with a new diameter is planned for it.
 """
 import argparse
 import json
@@ -372,4 +374,39 @@ assert len(second_layers) == 10, second_layers
 r = run([export("refused.zip")], src=on_second(9))
 assert r.returncode and not (scratch / "refused.zip").exists() and "same T9" in r.stdout + r.stderr, r.stdout[-800:]
 print(f"machine Second: T22 M6, S12000, F1100/F200, {len(second_layers)} layers; numbered T9 there: refused, no file")
+
+
+# 10. T2's entry edited in the saved design's database after the toolpath was made: made a ball
+# nose (renamed, T22) or deleted with its number given to the T4 ball nose, refused with no file;
+# given a 10 mm diameter, the clearing is planned for 10 mm.
+def edited_tools(name, edit):
+    meta = design_meta("t2.sc")
+    db = meta["org.carvepath.tools"]["database"]
+    edit(db, next(t for t in tools_named(db) if any(n["number"] == 2 for n in t["numbers"])))
+    ok(run([step("document.metadata.set", values={"org.carvepath.tools": meta["org.carvepath.tools"]})], src="t2.sc", save=name))
+    return name
+
+
+def ball(db, t2):
+    t2["geometry"]["kind"] = "ball_nose"
+    t2["name"] = "Ball nose"
+    t2["numbers"][0]["number"] = 22
+
+
+def deleted(db, t2):
+    for g in db["groups"]:
+        g["tools"] = [t for t in g["tools"] if t["id"] != t2["id"]]
+    next(t for t in tools_named(db) if any(n["number"] == 4 for n in t["numbers"]))["numbers"][0]["number"] = 2
+
+
+for why, edit, said in (("T2 made a ball nose", ball, "flat end mill"), ("T2 deleted, T4 ball nose numbered 2", deleted, "no longer in the Tool Database")):
+    r = run([export("refused.zip")], src=edited_tools("edited.sc", edit))
+    assert r.returncode and not (scratch / "refused.zip").exists() and said in r.stdout + r.stderr, (why, r.stdout[-800:])
+    print(f"refused, no file: {why}: {(r.stdout + r.stderr).strip().splitlines()[-1][:220]}")
+ok(run([export("wide.zip")], src=edited_tools("wide.sc", lambda db, t2: t2["geometry"].update(diameter=10.0))))
+wide = program("wide.zip")
+x_wide = min(m[1] for m in moves(section(wide, CLEARING)) if m[0] == 1 and abs(m[3] + 5) < 1e-3)
+x_t2 = min(m[1] for m in moves(clear) if m[0] == 1 and abs(m[3] + 5) < 1e-3)
+assert abs(x_t2 - 48.175) < 1e-3 and abs(x_wide - 50.0) < 1e-3, (x_t2, x_wide)
+print(f"T2 widened to 10 mm in the database: the clearing's outer lap moves from X{x_t2} to X{x_wide} (a 5 mm radius)")
 print("OK")
