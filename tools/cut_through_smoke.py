@@ -235,6 +235,23 @@ assert "into the bed" not in listed["Fit"]["status"], listed["Fit"]
 assert any("plug blank" in n for n in files("pair.zip")), list(files("pair.zip"))
 print(f"inlay pair, plug 4.8 mm on a 3.5 mm job: exported, status {listed['Fit']['status']!r}, warning {saved.get('warning')!r}")
 
+# A profile named like the pair's plug blank files ("Fit - plug blank") is neither exempt from the
+# allowance nor filed with the plug: alone it is refused for its depth, with the pair for its name.
+# Nothing is written either way.
+name = "Fit - plug blank"
+ok(run([step("carvepath.tool-library", action="open", name="pair")] + pair[1:-2] + square("R", [60, 20], [90, 50])
+       + [profile(depth=12, name=name)], save="collide.sc"))
+r = ok(run([step("carvepath.toolpaths")], src="collide.sc"))
+status = {t["name"]: t for t in replies(r)[-1]["toolpaths"]}[name]["status"]
+assert "8.50 mm into the bed" in status and "export refuses it" in status, status
+line = refused(run([export("collide-one.zip", toolpaths=name, files="toolpath")], src="collide.sc"), "collide-one.zip",
+               "Fit - plug blank cuts 8.50 mm into the bed")
+r = run([export("collide-all.zip", files="toolpath")], src="collide.sc")
+msg = r.stdout + r.stderr
+assert r.returncode and not (scratch / "collide-all.zip").exists(), msg[-1500:]
+assert "Fit - plug blank is the name of Fit's files for its plug blank" in msg, msg[-1500:]
+print(f"profile named like the plug blank: refused alone ({line.strip()[-90:]}) and with the pair, nothing written")
+
 # A negative allowance is refused.
 r = run([job(cut_through="-1")], src="l-mm.sc")
 assert r.returncode and "cut-through allowance must be 0 or more" in r.stdout + r.stderr, (r.stdout + r.stderr)[-800:]

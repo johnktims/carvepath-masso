@@ -69,6 +69,10 @@ type SideOps = Vec<(Operation, Side, String)>;
 struct Pairs {
     /// Filed name → (blank, the notes for that blank's files).
     blanks: std::collections::HashMap<String, (Blank, Vec<String>)>,
+    /// Which operations (by index in the job's operations) a pair cuts from its plug blank, from
+    /// the toolpath's definition rather than the name it is filed under, which another toolpath
+    /// could share.
+    plug_ops: std::collections::HashSet<usize>,
 }
 
 impl Pairs {
@@ -248,6 +252,7 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
     }
     carvepath_engine::job::inlay_pairs_match(&job.toolpaths).map_err(|e| bad("toolpaths", e.0))?;
     // Operations with the side they cut: from the sketch's facing (up: side 1, down: side 2).
+    blank_names_unshared(job.toolpaths.iter().filter(|t| wanted.is_empty() || wanted.contains(&t.name)))?;
     let mut ops: SideOps = Vec::new();
     let mut pairs = Pairs::default();
     let mut models = carvepath_engine::job::Models::new();
@@ -291,10 +296,14 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
             }
         }
         for op in o {
-            let filed = match carvepath_engine::job::inlay_blank(def, &op) {
+            let blank = carvepath_engine::job::inlay_blank(def, &op);
+            let filed = match blank {
                 Some(blank) => filed_name(&def.name, blank),
                 None => def.name.clone(),
             };
+            if blank == Some(Blank::Plug) {
+                pairs.plug_ops.insert(ops.len());
+            }
             ops.push((op, side, filed));
         }
     }
@@ -308,6 +317,29 @@ fn job_ops(st: &Stored, options: &Value) -> Result<(SideOps, Pairs), PluginError
         ));
     }
     Ok((ops, pairs))
+}
+
+/// A two-blank inlay's operations are filed under "<name> - pocket blank" and "<name> - plug
+/// blank", which pick their files and their exemption from the job's material. Refuse an export
+/// with another toolpath of either name: its moves would join that blank's files.
+fn blank_names_unshared<'a>(defs: impl Iterator<Item = &'a carvepath_engine::job::ToolpathDef> + Clone) -> Result<(), PluginError> {
+    let pairs = defs.clone().filter(|d| matches!(d.kind, Kind::Inlay { part: carvepath_engine::job::InlayPart::Pair, .. }));
+    for pair in pairs {
+        for blank in [Blank::Pocket, Blank::Plug] {
+            let filed = filed_name(&pair.name, blank);
+            if defs.clone().any(|d| d.name == filed) {
+                return Err(bad(
+                    "toolpaths",
+                    format!(
+                        "{filed} is the name of {}'s files for its {} blank: rename that toolpath, then export",
+                        pair.name,
+                        if blank == Blank::Plug { "plug" } else { "pocket" }
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A two-blank inlay's files are set up on each blank's own top, in a single-sided job: refuse
@@ -349,7 +381,7 @@ fn side_ops(all: &[(Operation, Side, String)], side: Side, setup: &Setup) -> (Ve
 /// a two-blank inlay's plug is cut from a blank of its own, not the job's material.
 fn cut_through_ok(all: &[(Operation, Side, String)], pairs: &Pairs, job: &JobSetup) -> Result<(), PluginError> {
     let reaches: Vec<_> =
-        all.iter().filter(|(_, _, filed)| pairs.blank(filed) != Some(Blank::Plug)).map(|(o, _, _)| carvepath_engine::setup::Reach::of(o)).collect();
+        all.iter().enumerate().filter(|(i, _)| !pairs.plug_ops.contains(i)).map(|(_, (o, _, _))| carvepath_engine::setup::Reach::of(o)).collect();
     carvepath_engine::setup::check_cut_through(&reaches, job).map_err(|e| bad("job", e))
 }
 
@@ -928,11 +960,18 @@ mod tests {
         assert!(cut_through_ok(&shallow, &Pairs::default(), &inch).is_ok(), "1.0 mm is inside 0.04 in");
         let deep = vec![(op("Cut", -13.8), Side::One, "Cut".to_string())];
         assert!(error_text(&cut_through_ok(&deep, &Pairs::default(), &inch).unwrap_err()).contains("Cut cuts 0.043 in into the bed"));
-        // A two-blank inlay's plug is cut from its own blank.
+        // A two-blank inlay's plug is cut from its own blank: known from its definition, not from
+        // the name it is filed under, which a profile can share.
         let mut pairs = Pairs::default();
         pairs.blanks.insert("Inlay - plug blank".into(), (Blank::Plug, Vec::new()));
-        let plug = vec![(op("Inlay plug", -12.0), Side::One, "Inlay - plug blank".to_string())];
-        assert!(cut_through_ok(&plug, &pairs, &job).is_ok());
+        pairs.plug_ops.insert(0);
+        let plug = vec![
+            (op("Inlay - plug", -12.0), Side::One, "Inlay - plug blank".to_string()),
+            (op("Inlay - plug blank", -12.0), Side::One, "Inlay - plug blank".to_string()),
+        ];
+        assert!(cut_through_ok(&plug[..1], &pairs, &job).is_ok());
+        let e = error_text(&cut_through_ok(&plug, &pairs, &job).unwrap_err());
+        assert!(e.contains("Inlay - plug blank cuts 3.00 mm") && !e.contains("Inlay - plug cuts"), "{e}");
     }
 
     #[test]
@@ -1214,6 +1253,45 @@ mod tests {
             let e = error_text(&export_files(&st, &json!({"toolpaths": only})).unwrap_err());
             assert!(e.contains("no longer fit") && e.contains("4 mm") && e.contains("Part pair"), "{e}");
         }
+    }
+
+    #[test]
+    fn a_toolpath_named_like_a_pair_s_blank_files_is_refused() {
+        use carvepath_engine::job::{InlayPart, Kind, ToolpathDef};
+        use carvepath_engine::ops::InlayParams;
+        let def = |name: &str, kind: Kind| ToolpathDef {
+            name: name.into(),
+            sketch: "Motif".into(),
+            drawn: None,
+            form: None,
+            profiles: vec![0],
+            curves: vec![],
+            kind,
+        };
+        let pair = |part| Kind::Inlay {
+            inlay: InlayParams { pocket_depth: 3.0, start_depth: 2.8, male_depth: 2.0, margin: 8.0 },
+            params: Default::default(),
+            v_tool: Default::default(),
+            clear_tool: None,
+            part,
+        };
+        let profile = || Kind::Profile(Default::default());
+        let setup = Setup { job: Some(carvepath_engine::setup::JobSetup::default()), ..Default::default() };
+        let mut st = Stored { setup, job: Job::default(), meta: json!({}), design: String::new() };
+        for blank in ["plug", "pocket"] {
+            st.job.toolpaths = vec![def("Fit", pair(InlayPart::Pair)), def(&format!("Fit - {blank} blank"), profile())];
+            // The whole job, or the two by name: refused before anything is rebuilt or written.
+            for only in ["", &format!("Fit,Fit - {blank} blank")] {
+                let e = error_text(&export_files(&st, &json!({"toolpaths": only})).unwrap_err());
+                assert!(e.contains(&format!("Fit - {blank} blank is the name of Fit's files for its {blank} blank")), "{e}");
+            }
+            // Either alone shares no file, so it isn't refused for its name.
+            assert!(blank_names_unshared(st.job.toolpaths[..1].iter()).is_ok());
+            assert!(blank_names_unshared(st.job.toolpaths[1..].iter()).is_ok());
+        }
+        // A one-blank inlay's operations are filed under its own name.
+        st.job.toolpaths = vec![def("Fit", pair(InlayPart::Both)), def("Fit - plug blank", profile())];
+        assert!(blank_names_unshared(st.job.toolpaths.iter()).is_ok());
     }
 
     #[test]
