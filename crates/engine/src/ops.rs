@@ -713,10 +713,10 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     };
     // Loops with fewer tabs than asked (and the fewest any got), and loops with none.
     let (mut fewer, mut fewest, mut bare) = (0, usize::MAX, 0);
-    // Each outline is cut to full depth before the next. With a final pass, the passes down
-    // follow an outline `last` further from the part, and the final pass the outline itself,
-    // once at full depth. Tabs are placed on the final outline, and the passes down lift
-    // beside them.
+    // Each outline is cut to full depth before the next, a shape's holes before its outline.
+    // With a final pass, the passes down follow an outline `last` further from the part, and the
+    // final pass the outline itself, once at full depth. Tabs are placed on the final outline,
+    // and the passes down lift beside them.
     let mut passes = Vec::new();
     // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
     let mut uncut = 0;
@@ -734,27 +734,45 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         }
         let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
         let near = last + p.step + 1e-3;
-        for (ring, material_inside) in rough {
-            let ring = orient(ring, material_inside, p.direction);
-            let perimeter = ring_length(&ring);
-            let intervals = if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
-            let mut prev = 0.0;
-            for &depth in &depths {
-                let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
-                let pts = if !intervals.is_empty() && -depth < tab_top { with_tabs(pts, perimeter, &intervals) } else { pts };
-                passes.push(Pass::cut(simplify(&pts, 0.002)));
-                prev = depth;
+        // The shape's holes before its outline, so the part is still held while they are cut:
+        // the most deeply nested loops first, each level's passes down and then its final pass.
+        // A shape without holes keeps one level, and today's order, even where the cutter bridges
+        // a narrow opening and its offset has a loop inside another.
+        let nest = |l: &[(Vec<P2>, bool)]| -> Vec<usize> {
+            if region.holes.is_empty() {
+                return vec![0; l.len()];
             }
-        }
-        if last > 0.0 {
-            for (ring, material_inside) in finals {
-                let ring = orient(ring, material_inside, p.direction);
+            let rings: Vec<Vec<P2>> = l.iter().map(|(r, _)| r.clone()).collect();
+            rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
+        };
+        let (rough_nest, final_nest) = (nest(&rough), nest(&finals));
+        let mut levels: Vec<usize> = rough_nest.iter().chain(&final_nest).copied().collect();
+        levels.sort_unstable_by(|a, b| b.cmp(a));
+        levels.dedup();
+        for level in levels {
+            for ((ring, material_inside), _) in rough.iter().zip(&rough_nest).filter(|(_, n)| **n == level) {
+                let ring = orient(ring.clone(), *material_inside, p.direction);
                 let perimeter = ring_length(&ring);
-                let intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
-                // Down the cleared slot beside the wall, then once round at full depth.
-                let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
-                let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
-                passes.push(Pass::cut(simplify(&pts, 0.002)));
+                let intervals =
+                    if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
+                let mut prev = 0.0;
+                for &depth in &depths {
+                    let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
+                    let pts = if !intervals.is_empty() && -depth < tab_top { with_tabs(pts, perimeter, &intervals) } else { pts };
+                    passes.push(Pass::cut(simplify(&pts, 0.002)));
+                    prev = depth;
+                }
+            }
+            if last > 0.0 {
+                for ((ring, material_inside), _) in finals.iter().zip(&final_nest).filter(|(_, n)| **n == level) {
+                    let ring = orient(ring.clone(), *material_inside, p.direction);
+                    let perimeter = ring_length(&ring);
+                    let intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
+                    // Down the cleared slot beside the wall, then once round at full depth.
+                    let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
+                    let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
+                    passes.push(Pass::cut(simplify(&pts, 0.002)));
+                }
             }
         }
         if passes.len() == before {
