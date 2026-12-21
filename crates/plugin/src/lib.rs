@@ -23,6 +23,7 @@ use std::rc::Rc;
 mod form;
 mod panel;
 mod tooldb;
+mod toolfind;
 mod toolpaths_panel;
 mod units_table;
 

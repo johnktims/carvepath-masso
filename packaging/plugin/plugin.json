@@ -2655,9 +2655,19 @@
               "default": "End mill"
             },
             "units": {
-              "$ref": "#/$defs/units",
+              "type": "string",
               "title": "Units",
-              "description": "Units for this tool's sizes and feeds"
+              "oneOf": [
+                {
+                  "const": "mm",
+                  "title": "Millimetres"
+                },
+                {
+                  "const": "in",
+                  "title": "Inches"
+                }
+              ],
+              "description": "Units for this tool's sizes and feeds (its own, unless changed here)"
             },
             "group": {
               "type": "string",
@@ -2676,6 +2686,24 @@
               "type": "string",
               "title": "Notes",
               "default": ""
+            },
+            "manufacturer": {
+              "type": "string",
+              "title": "Manufacturer",
+              "default": "",
+              "description": "Who makes it (Amana, Whiteside...), when known: Find and the panel's Manufacturer filter look here"
+            },
+            "part_number": {
+              "type": "string",
+              "title": "Part number",
+              "default": "",
+              "description": "The maker's part number, when known: Find matches it with or without its dashes"
+            },
+            "pinned": {
+              "type": "boolean",
+              "title": "Pinned",
+              "default": false,
+              "description": "Pinned tools head the Tool Database list and the toolpath forms' Tool dropdowns (for you, in this database)"
             },
             "diameter": {
               "type": "string",

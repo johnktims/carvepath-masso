@@ -6,6 +6,20 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: the Tool Database's **Find** forgives spacing, punctuation and a slip in a longer word,
+  finds sizes in either unit (`6mm`, `1/4"`, `0.25 in`), and matches a tool's new **Manufacturer**
+  and **Part number** (set in Edit Tool). Everything it found before it still finds, except that
+  `T5` now finds only T5, not T50 to T59. When one tool is left, it becomes the picked tool.
+- Added: **Type**, **Manufacturer**, **Diameter** (sizes, ranges and bounds in mm or inches) and
+  **Pinned only** filters in the Tool Database panel, with a count of the tools shown.
+- Added: **pinned** tools, per user and per database: they head the Tool Database list and the
+  toolpath forms' Tool dropdowns.
+- Fixed: Edit Tool run from a script with only some fields no longer rewrites an inch tool's sizes
+  and feeds as if typed in inches from millimetre values, and switching **Air assist** in Edit Tool
+  is saved.
+- Changed: a tool database too big for the design to keep a copy of (64 KiB) is refused with a
+  message that says so and to split it, instead of SolidCraft's metadata error.
+
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the

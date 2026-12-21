@@ -4,6 +4,7 @@
 use crate::craft::plugin::types::{PluginError, Value as UiValue};
 use crate::craft::plugin::{files, folders, forms, ui};
 use crate::panel::{datum as d, next_rev, row_key, store, stored};
+use crate::toolfind;
 use carvepath_engine::library::{self, Cutting, Geometry, Group, LibTool, Library, Number};
 use carvepath_engine::ops::{Tool, ToolKind};
 use carvepath_engine::setup;
@@ -102,13 +103,31 @@ fn design_copy(name: &str) -> Result<Option<Library>, PluginError> {
     Ok(copy_in(&crate::doc()?["metadata"], name))
 }
 
+/// The most a design's copy of its tool database may take, as JSON.
+const DESIGN_COPY_LIMIT: usize = 64 * 1024;
+
 /// Keep `lib` (database `name`) as the design's copy, unless it already is (no needless edit).
 fn keep_in_design(name: &str, lib: &Library) -> Result<(), PluginError> {
     if crate::in_preview() || design_copy(name)?.is_some_and(|have| have.to_text() == lib.to_text()) {
         return Ok(());
     }
+    let copy = copy_value(name, lib);
+    // SolidCraft keeps at most 64 KiB under one metadata key, and refuses more with a message
+    // that doesn't say what to do.
+    let size = copy.to_string().len();
+    if size > DESIGN_COPY_LIMIT {
+        return Err(bad(
+            "library",
+            format!(
+                "{name} has {} tools ({} KB), more than a design can keep a copy of ({} KB): split it into smaller tool databases",
+                lib.tools().count(),
+                size / 1024,
+                DESIGN_COPY_LIMIT / 1024
+            ),
+        ));
+    }
     let mut m = serde_json::Map::new();
-    m.insert(DESIGN_KEY.into(), copy_value(name, lib));
+    m.insert(DESIGN_KEY.into(), copy);
     crate::set_metadata(m)
 }
 
@@ -142,10 +161,14 @@ const FORMS_KEY: &str = "tools-for-forms";
 
 pub fn remember_for_forms(lib: &Library, st: &setup::Setup) -> Result<(), PluginError> {
     let (material, machine) = context(lib, st);
+    let pinned = pins(&current(st));
     let mut tools: Vec<Value> = Vec::new();
     let mut size = 0;
     for (_, t) in lib.tools() {
-        let v = json!({ "id": t.id, "name": t.name, "tool": t.tool_for(&material, &machine) });
+        let mut v = json!({ "id": t.id, "name": t.name, "tool": t.tool_for(&material, &machine) });
+        if pinned.contains(&t.id) {
+            v["pinned"] = json!(true);
+        }
         size += v.to_string().len();
         // Per-user storage holds 64 KiB in all: keep well under it.
         if size > 48_000 {
@@ -227,6 +250,17 @@ fn remembered_tools() -> Vec<(String, String, Tool)> {
         .unwrap_or_default()
 }
 
+/// The ids of the pinned tools in the per-user copy.
+fn remembered_pins() -> Vec<String> {
+    remembered()
+        .and_then(|mem| {
+            mem["tools"]
+                .as_array()
+                .map(|a| a.iter().filter(|v| v["pinned"] == json!(true)).filter_map(|v| v["id"].as_str().map(String::from)).collect())
+        })
+        .unwrap_or_default()
+}
+
 /// A tool by id, name or number (`T7`, `7`).
 fn find_remembered<'a>(tools: &'a [(String, String, Tool)], key: &str) -> Option<&'a (String, String, Tool)> {
     let key = key.trim();
@@ -251,6 +285,14 @@ fn tool_choice(number: u32, name: &str) -> Value {
         title = title.chars().take(MAX_TITLE - 1).collect::<String>() + "…";
     }
     json!({ "const": format!("T{number}"), "title": title })
+}
+
+/// A pinned tool's Tool dropdown choice: starred, so the pinned tools at the top stand out.
+fn pinned_choice(number: u32, name: &str) -> Value {
+    let mut c = tool_choice(number, name);
+    let title: String = c["title"].as_str().unwrap_or_default().chars().take(MAX_TITLE - 2).collect();
+    c["title"] = json!(format!("★ {title}"));
+    c
 }
 
 /// The Tool choice that names no Tool Database tool: the form's own sizes, speeds and feeds are
@@ -288,10 +330,16 @@ pub fn form_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &
     // A Tool dropdown of the numbered tools this toolpath can use, each titled with its name.
     let mut chosen: Option<String> = None;
     if let Some(kinds) = crate::form::tools_for(entry) {
-        let mut numbered: Vec<(u32, &str)> =
-            tools.iter().filter(|(_, _, t)| kinds.contains(&t.kind)).filter_map(|(_, name, t)| Some((t.number?, name.as_str()))).collect();
-        numbered.sort_by_key(|(n, _)| *n);
-        numbered.dedup_by_key(|(n, _)| *n);
+        // Pinned tools first (in number order), then the rest; a number twice is offered once.
+        let pinned = remembered_pins();
+        let mut numbered: Vec<(u32, &str, bool)> = tools
+            .iter()
+            .filter(|(_, _, t)| kinds.contains(&t.kind))
+            .filter_map(|(id, name, t)| Some((t.number?, name.as_str(), pinned.contains(id))))
+            .collect();
+        numbered.sort_by_key(|(n, _, p)| (*n, !*p));
+        numbered.dedup_by_key(|(n, _, _)| *n);
+        numbered.sort_by_key(|(n, _, p)| (!*p, *n));
         numbered.truncate(MAX_CHOICES - 1);
         let none = json!({ "const": NO_TOOL, "title": "None: use the settings below" });
         if numbered.is_empty() {
@@ -301,11 +349,11 @@ pub fn form_defaults(entry: &str, values: &Value, units: setup::JobUnits, out: &
             ));
             return;
         }
-        let offered: Vec<String> = numbered.iter().map(|(n, _)| format!("T{n}")).collect();
+        let offered: Vec<String> = numbered.iter().map(|(n, _, _)| format!("T{n}")).collect();
         // The tool picked in the Tool Database panel, when this toolpath can use it.
         let picked = selected().and_then(|id| tools.iter().find(|(tid, _, _)| *tid == id)).and_then(|(_, _, t)| t.number).map(|n| format!("T{n}"));
         let default = picked.filter(|t| offered.contains(t)).unwrap_or_else(|| offered[0].clone());
-        let mut choices: Vec<Value> = numbered.iter().map(|(n, name)| tool_choice(*n, name)).collect();
+        let mut choices: Vec<Value> = numbered.iter().map(|(n, name, p)| if *p { pinned_choice(*n, name) } else { tool_choice(*n, name) }).collect();
         choices.push(none);
         out["tool"]["default"] = json!(default);
         out["tool"]["choices"] = json!(choices);
@@ -570,16 +618,100 @@ fn find_text() -> String {
     stored(FIND_KEY).unwrap_or_default()
 }
 
-/// Words to look for: lower case, with 1/4" read as 1/4 in.
-fn find_words(text: &str) -> Vec<String> {
-    text.to_lowercase().replace(['"', '\u{201d}'], " in ").split_whitespace().map(String::from).collect()
+/// Per-user: the panel's filters, as typed and picked.
+const FILTER_KEY: &str = "panel-filter";
+/// The Type filter's choice that lets every type through.
+const ANY_TYPE: &str = "Any type";
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct FilterState {
+    /// Any type, or a type as the Edit Tool dialog names it.
+    kind: String,
+    maker: String,
+    diameter: String,
+    pinned: bool,
 }
 
-/// Whether a tool matches every word: in its name, notes, group, type or number (T5).
-fn tool_matches(words: &[String], group: &str, t: &LibTool, machine: &str) -> bool {
-    let number = t.number_on(machine).map(|n| format!("t{n}")).unwrap_or_default();
-    let hay = format!("{} {} {} {} {}", t.name, t.notes, group, kind_label(t.geometry.kind), number).to_lowercase().replace('"', " in ");
-    words.iter().all(|w| hay.contains(w.as_str()))
+fn filter_state() -> FilterState {
+    stored(FILTER_KEY).unwrap_or_default()
+}
+
+/// Per-user: the pinned tools, by tool id, for each tool database.
+const PINS_KEY: &str = "pinned-tools";
+/// The list's first group: the pinned tools.
+const PINNED: &str = "★ Pinned";
+
+fn all_pins() -> std::collections::BTreeMap<String, Vec<String>> {
+    stored(PINS_KEY).unwrap_or_default()
+}
+
+/// The pinned tools of database `name`.
+fn pins(name: &str) -> Vec<String> {
+    all_pins().remove(name).unwrap_or_default()
+}
+
+fn set_pins(name: &str, ids: Vec<String>) -> Result<(), PluginError> {
+    let mut all = all_pins();
+    if ids.is_empty() {
+        all.remove(name);
+    } else {
+        all.insert(name.to_string(), ids);
+    }
+    store(PINS_KEY, &all)
+}
+
+/// The tool a list row names: tool rows, and pinned rows (`pin:<id>`).
+fn tool_key(row: &str) -> &str {
+    let k = row_key(row);
+    k.strip_prefix("pin:").unwrap_or(k)
+}
+
+/// The job's units (mm without a Job Setup): a plain number in the Diameter filter is in them.
+fn job_units(st: &setup::Setup) -> setup::JobUnits {
+    st.job.map_or(setup::JobUnits::Mm, |j| j.units)
+}
+
+/// What the panel lists: the Find box's words and the filters, read once per redraw.
+struct Shown {
+    words: Vec<toolfind::Word>,
+    filters: toolfind::Filters,
+    pins: Vec<String>,
+    /// Why a filter was set aside (a diameter that can't be read).
+    problem: Option<String>,
+}
+
+impl Shown {
+    fn now(st: &setup::Setup, lib_name: &str) -> Shown {
+        let f = filter_state();
+        let (sizes, problem) = match toolfind::sizes(&f.diameter, job_units(st)) {
+            Ok(s) => (s, None),
+            Err(e) => (None, Some(e)),
+        };
+        let kind = KINDS.iter().find(|(_, l)| l.eq_ignore_ascii_case(f.kind.trim())).map(|(k, _)| *k);
+        Shown {
+            words: toolfind::words(&find_text()),
+            filters: toolfind::Filters { kind, maker: f.maker, sizes, pinned_only: f.pinned },
+            pins: pins(lib_name),
+            problem,
+        }
+    }
+    /// Whether the list is narrowed: groups then open, and hold only what matches.
+    fn narrowed(&self) -> bool {
+        !self.words.is_empty() || self.filters.any()
+    }
+    fn pinned(&self, t: &LibTool) -> bool {
+        self.pins.contains(&t.id)
+    }
+    fn lets_through(&self, group: &str, t: &LibTool, machine: &str) -> bool {
+        self.filters.pass(t, self.pinned(t))
+            && (self.words.is_empty()
+                || toolfind::matches(&self.words, &toolfind::Hay::new(t, group, kind_label(t.geometry.kind), machine), t, machine))
+    }
+    /// The tools shown, by id, in list order (deleted tools last, as they are listed).
+    fn ids(&self, lib: &Library, machine: &str) -> Vec<String> {
+        lib.tools().filter(|(g, t)| self.lets_through(&g.name, t, machine)).map(|(_, t)| t.id.clone()).collect()
+    }
 }
 
 /// The tool being edited: the remembered one while it is in the library, else the first tool.
@@ -597,47 +729,90 @@ fn prune(lib: &mut Library) {
 /// The app keeps the list's row highlight itself and a plugin can't move it, so after New tool or
 /// Delete it would mark the wrong tool. Row ids therefore carry a counter that changes on every
 /// redraw: the highlight never outlives a redraw, and the tool being edited is marked » instead.
-fn refresh(lib: &Library, st: &setup::Setup, sel: Option<&str>) -> Result<(), PluginError> {
+fn refresh(lib: &Library, st: &setup::Setup, sel: Option<&str>) -> Result<usize, PluginError> {
     let (material, machine) = context(lib, st);
     let rev = next_rev(REV_KEY);
     let folded = folded();
     let find = find_text();
-    let words = find_words(&find);
+    let f = filter_state();
+    let shown = Shown::now(st, &current(st));
+    let narrowed = shown.narrowed();
     let mut data = vec![
         d("/context/material".into(), UiValue::Text(material.clone())),
         d("/context/machine".into(), UiValue::Text(machine.clone())),
         d("/find/text".into(), UiValue::Text(find.clone())),
+        d("/filter/type".into(), UiValue::Text(if f.kind.trim().is_empty() { ANY_TYPE.into() } else { f.kind.clone() })),
+        d("/filter/maker".into(), UiValue::Text(f.maker.clone())),
+        d("/filter/diameter".into(), UiValue::Text(f.diameter.clone())),
+        d("/filter/pinned".into(), UiValue::Flag(f.pinned)),
     ];
+    let picked_tool = sel.and_then(|id| lib.tools().find(|(_, t)| t.id == id)).map(|(_, t)| t);
+    data.push(d(
+        "/picked/name".into(),
+        UiValue::Text(picked_tool.map_or(String::new(), |t| match t.number_on(&machine) {
+            Some(n) => format!("T{n} {}", t.name),
+            None => t.name.clone(),
+        })),
+    ));
+    data.push(d("/picked/pinned".into(), UiValue::Flag(picked_tool.is_some_and(|t| shown.pinned(t)))));
     let mut i = 0;
-    for g in &lib.groups {
-        let row = |i: usize, k: &str| format!("/tools/{i}/{k}");
-        // While finding: only the matching tools, in every group, unfolded.
-        let tools: Vec<&LibTool> = g.tools.iter().filter(|t| words.is_empty() || tool_matches(&words, &g.name, t, &machine)).collect();
-        if tools.is_empty() && !words.is_empty() {
-            continue;
-        }
-        let shut = words.is_empty() && folded.iter().any(|f| f == &g.name);
-        let label = if shut { format!("+ {} ({})", g.name, g.tools.len()) } else { format!("− {}", g.name) };
-        data.push(d(row(i, "id"), UiValue::Text(format!("group:{}#{rev}", g.name))));
-        data.push(d(row(i, "name"), UiValue::Text(label)));
-        data.push(d(row(i, "indent"), UiValue::Integer(0)));
+    let mut count = 0;
+    let total = lib.tools().filter(|(g, _)| g.name != DELETED).count();
+    let row = |i: usize, k: &str| format!("/tools/{i}/{k}");
+    let rows = |data: &mut Vec<_>, i: &mut usize, label: &str, key: String, tools: &[&LibTool], shut: bool, prefix: &str| {
+        data.push(d(row(*i, "id"), UiValue::Text(format!("group:{key}#{rev}"))));
+        data.push(d(row(*i, "name"), UiValue::Text(if shut { format!("+ {label} ({})", tools.len()) } else { format!("− {label}") })));
+        data.push(d(row(*i, "indent"), UiValue::Integer(0)));
         // Rows are reused from one redraw to the next: a group row clears what a tool row left.
-        data.push(d(row(i, "diameter"), UiValue::Text(String::new())));
-        i += 1;
+        data.push(d(row(*i, "diameter"), UiValue::Text(String::new())));
+        *i += 1;
         if shut {
-            continue;
+            return;
         }
         for t in tools {
             let mark = if Some(t.id.as_str()) == sel { "» " } else { "" };
             // The tool number leads the name: the table's columns share its width equally.
             let number = t.number_on(&machine).map(|n| format!("T{n}  ")).unwrap_or_default();
-            data.push(d(row(i, "id"), UiValue::Text(format!("{}#{rev}", t.id))));
-            data.push(d(row(i, "name"), UiValue::Text(format!("{mark}{number}{}", t.name))));
-            data.push(d(row(i, "indent"), UiValue::Integer(1)));
-            data.push(d(row(i, "diameter"), UiValue::Text(size_text(t.geometry.diameter, t.units()))));
-            i += 1;
+            let star = if prefix.is_empty() && shown.pinned(t) { "★ " } else { "" };
+            data.push(d(row(*i, "id"), UiValue::Text(format!("{prefix}{}#{rev}", t.id))));
+            data.push(d(row(*i, "name"), UiValue::Text(format!("{mark}{number}{star}{}", t.name))));
+            data.push(d(row(*i, "indent"), UiValue::Integer(1)));
+            data.push(d(row(*i, "diameter"), UiValue::Text(size_text(t.geometry.diameter, t.units()))));
+            *i += 1;
         }
+    };
+    // The pinned tools first, in the order they were pinned (none in Deleted tools).
+    let pinned: Vec<&LibTool> = shown
+        .pins
+        .iter()
+        .filter_map(|id| lib.tools().find(|(g, t)| t.id == *id && g.name != DELETED))
+        .filter(|(g, t)| shown.lets_through(&g.name, t, &machine))
+        .map(|(_, t)| t)
+        .collect();
+    if !pinned.is_empty() && !shown.filters.pinned_only {
+        let shut = !narrowed && folded.iter().any(|f| f == PINNED);
+        rows(&mut data, &mut i, PINNED, PINNED.into(), &pinned, shut, "pin:");
     }
+    for g in &lib.groups {
+        // While finding or filtering: only the matching tools, in every group, unfolded.
+        let tools: Vec<&LibTool> = g.tools.iter().filter(|t| shown.lets_through(&g.name, t, &machine)).collect();
+        if g.name != DELETED {
+            count += tools.len();
+        }
+        if tools.is_empty() && narrowed {
+            continue;
+        }
+        let shut = !narrowed && folded.iter().any(|f| f == &g.name);
+        let all: Vec<&LibTool> = if shut { g.tools.iter().collect() } else { tools };
+        rows(&mut data, &mut i, &g.name, g.name.clone(), &all, shut, "");
+    }
+    let status = match (&shown.problem, narrowed) {
+        (Some(p), _) => p.clone(),
+        (None, true) if count == 0 => format!("No tools match, of {total}: change Find or the filters"),
+        (None, true) => format!("{count} of {total} tools"),
+        (None, false) => format!("{total} tools"),
+    };
+    data.push(d("/filter/status".into(), UiValue::Text(status)));
     // Clearing first blanks the whole panel for a moment, so only clear when the list got shorter
     // (rows left over from a longer list would otherwise stay).
     const ROWS_KEY: &str = "panel-rows";
@@ -646,7 +821,7 @@ fn refresh(lib: &Library, st: &setup::Setup, sel: Option<&str>) -> Result<(), Pl
     }
     store(ROWS_KEY, &i)?;
     ui::set_data(PANEL, &data)?;
-    Ok(())
+    Ok(count)
 }
 
 /// A length (or a feed, per minute) in mm as shown in `u`: inches to 4 places (feeds to 1), mm to 3
@@ -897,7 +1072,7 @@ pub fn on_change(p: &Value) -> Result<Value, PluginError> {
     match (kind.as_str(), path.as_str()) {
         ("select", _) => {
             if let Some(r) = row {
-                let key = row_key(&r);
+                let key = tool_key(&r);
                 if let Some(g) = key.strip_prefix("group:") {
                     // A group row folds or unfolds the group.
                     let mut f = folded();
@@ -914,9 +1089,36 @@ pub fn on_change(p: &Value) -> Result<Value, PluginError> {
                 }
             }
         }
-        (_, "/find/text") => {
-            let v = value.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
-            store(FIND_KEY, &v)?;
+        (_, "/find/text") | (_, "/filter/type") | (_, "/filter/maker") | (_, "/filter/diameter") | (_, "/filter/pinned") => {
+            let text = value.as_ref().and_then(Value::as_str).unwrap_or_default().to_string();
+            if path == "/find/text" {
+                store(FIND_KEY, &text)?;
+            } else {
+                let mut f = filter_state();
+                match path.as_str() {
+                    "/filter/type" => f.kind = if text == ANY_TYPE { String::new() } else { text },
+                    "/filter/maker" => f.maker = text,
+                    "/filter/diameter" => f.diameter = text,
+                    _ => f.pinned = value.as_ref().and_then(Value::as_bool).unwrap_or(false),
+                }
+                store(FILTER_KEY, &f)?;
+            }
+            // Narrowed to one tool: it becomes the tool Edit, Copy, Pin and the toolpath forms use,
+            // so typing its number or name is enough to pick it.
+            let shown = Shown::now(&st, &current(&st));
+            let (_, machine) = context(&lib, &st);
+            if shown.narrowed()
+                && let [only] = shown.ids(&lib, &machine).as_slice()
+                && lib.tools().any(|(g, t)| t.id == *only && g.name != DELETED)
+            {
+                set_selected(only)?;
+                sel = Some(only.clone());
+            }
+        }
+        (_, "/picked/pinned") => {
+            if let Some(id) = sel.clone() {
+                set_pinned(&lib, &st, &id, value.as_ref().and_then(Value::as_bool).unwrap_or(false))?;
+            }
         }
         (_, "/context/material") | (_, "/context/machine") => {
             let v = value.as_ref().and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string();
@@ -938,8 +1140,8 @@ pub fn on_change(p: &Value) -> Result<Value, PluginError> {
         }
         _ => {}
     }
-    refresh(&lib, &st, sel.as_deref())?;
-    Ok(json!({ "editing": sel }))
+    let shown = refresh(&lib, &st, sel.as_deref())?;
+    Ok(json!({ "editing": sel, "shown": shown }))
 }
 
 fn edit_field(lib: &mut Library, st: &setup::Setup, id: &str, field: &str, v: Value) -> Result<(), PluginError> {
@@ -981,6 +1183,8 @@ fn edit_field(lib: &mut Library, st: &setup::Setup, id: &str, field: &str, v: Va
         "units" => t.units = Some(if text().eq_ignore_ascii_case("inches") { setup::JobUnits::In } else { setup::JobUnits::Mm }),
         "name" => t.name = text(),
         "notes" => t.notes = text(),
+        "manufacturer" => t.manufacturer = text(),
+        "part_number" => t.part_number = text(),
         "type" => {
             let l = text();
             t.geometry.kind =
@@ -1065,6 +1269,9 @@ struct Editing {
     group: String,
     material: String,
     machine: String,
+    /// Pinned (for this user, in this database) when the dialog opened.
+    #[serde(default)]
+    pinned: bool,
 }
 
 /// Whether an entry was run from a panel (a button or a double-click), where it may open a dialog.
@@ -1077,7 +1284,8 @@ fn from_panel(p: &Value) -> bool {
 fn open_editor(lib: &Library, st: &setup::Setup, id: &str, show: bool) -> Result<(), PluginError> {
     let (material, machine) = context(lib, st);
     let (g, t) = lib.tools().find(|(_, t)| t.id == id).ok_or_else(|| bad("tool", "that tool is no longer in the library"))?;
-    store(EDITING_KEY, &Editing { tool: t.clone(), group: g.name.clone(), material, machine })?;
+    let pinned = pins(&current(st)).contains(&t.id);
+    store(EDITING_KEY, &Editing { tool: t.clone(), group: g.name.clone(), material, machine, pinned })?;
     if show {
         // Units set from the start: the hook fills the sizes in once the dialog opens, and in the
         // Units the dialog shows then. A default it sets later doesn't run the hook again, so an
@@ -1094,7 +1302,7 @@ pub fn edit(p: &Value) -> Result<Value, PluginError> {
     }
     let lib = read()?;
     let st = crate::read_setup()?;
-    let clicked = p["row"].as_str().map(|r| row_key(r).to_string()).filter(|k| lib.tools().any(|(_, t)| &t.id == k));
+    let clicked = p["row"].as_str().map(|r| tool_key(r).to_string()).filter(|k| lib.tools().any(|(_, t)| &t.id == k));
     let id = clicked.or_else(|| picked(&lib)).ok_or_else(|| bad("tool", "the library has no tools yet: use New tool"))?;
     set_selected(&id)?;
     refresh(&lib, &st, Some(&id))?;
@@ -1120,6 +1328,9 @@ fn editor_fields(e: &Editing, u: setup::JobUnits) -> Vec<(&'static str, Value)> 
         ("group", json!(e.group)),
         ("number", json!(t.number_on(&e.machine).unwrap_or(0))),
         ("notes", json!(t.notes)),
+        ("manufacturer", json!(t.manufacturer)),
+        ("part_number", json!(t.part_number)),
+        ("pinned", json!(e.pinned)),
         ("diameter", len(g.diameter)),
         ("angle", json!(g.angle_deg)),
         ("tip_diameter", len(g.tip_diameter)),
@@ -1175,9 +1386,11 @@ pub fn editor_hook(values: &Value) -> Value {
 
 /// Whether a submitted value is the one the dialog showed.
 fn same(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => (x - y).abs() < 1e-9,
-        _ => a.as_str().map(str::trim) == b.as_str().map(str::trim),
+    match (a.as_f64(), b.as_f64(), a.as_str(), b.as_str()) {
+        (Some(x), Some(y), _, _) => (x - y).abs() < 1e-9,
+        (_, _, Some(x), Some(y)) => x.trim() == y.trim(),
+        // Toggles (Pinned, Air assist), and a value of another kind than shown.
+        _ => a == b,
     }
 }
 
@@ -1208,7 +1421,12 @@ pub fn apply_edit(p: &Value) -> Result<Value, PluginError> {
     for (k, v) in editor_fields(&e, u) {
         // A field the dialog hid (an angle on an end mill) isn't sent: it stays as it is.
         if let Some(new) = p.get(k).filter(|new| !same(new, &v)) {
-            edit_field(&mut lib, &st, &id, k, new.clone())?;
+            if k == "pinned" {
+                // Kept per user, not in the database.
+                set_pinned(&lib, &st, &id, new.as_bool().unwrap_or(false))?;
+            } else {
+                edit_field(&mut lib, &st, &id, k, new.clone())?;
+            }
             changed.push(k);
         }
     }
@@ -1280,6 +1498,12 @@ pub fn action(entry: &str, p: &Value) -> Result<Value, PluginError> {
             // The tool now edited: the next in the list, else the one before.
             sel = order.get(at + 1).or_else(|| at.checked_sub(1).and_then(|i| order.get(i))).cloned();
             if from == DELETED {
+                let name = current(&st);
+                let mut ids = pins(&name);
+                if ids.contains(&t.id) {
+                    ids.retain(|x| *x != t.id);
+                    set_pins(&name, ids)?;
+                }
                 format!("removed {} for good", t.name)
             } else {
                 let name = t.name.clone();
@@ -1312,6 +1536,29 @@ pub fn action(entry: &str, p: &Value) -> Result<Value, PluginError> {
     Ok(json!({ "note": note }))
 }
 
+/// Pin or unpin a tool: pinned tools head the list and the toolpath forms' Tool dropdowns. Pins
+/// are per user and per tool database, by tool id, so they last through edits, renumbering and
+/// reopening, and a copy starts unpinned. Returns whether that changed anything.
+fn set_pinned(lib: &Library, st: &setup::Setup, id: &str, on: bool) -> Result<bool, PluginError> {
+    let (g, t) = lib.tools().find(|(_, t)| t.id == id).ok_or_else(|| bad("tool", "that tool is no longer in the library"))?;
+    let name = current(st);
+    let mut ids = pins(&name);
+    if ids.iter().any(|x| x == id) == on {
+        return Ok(false);
+    }
+    if on && g.name == DELETED {
+        return Err(bad("pinned", format!("{} is in {DELETED}: move it to another group (Edit › Group) to pin it", t.name)));
+    }
+    if on {
+        ids.push(id.to_string());
+    } else {
+        ids.retain(|x| x != id);
+    }
+    set_pins(&name, ids)?;
+    remember_for_forms(lib, st)?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1328,7 +1575,7 @@ mod tests {
 
     fn editing(name: &str, diameter: f64) -> Editing {
         let tool = LibTool { id: "t1".into(), name: name.into(), geometry: Geometry { diameter, ..Geometry::default() }, ..LibTool::default() };
-        Editing { tool, group: "My tools".into(), material: "MDF".into(), machine: "My router".into() }
+        Editing { tool, group: "My tools".into(), material: "MDF".into(), machine: "My router".into(), pinned: false }
     }
 
     #[test]
@@ -1440,5 +1687,6 @@ mod tests {
         assert!(same(&json!(18000), &json!(18000.0)));
         assert!(!same(&json!("0.25 in"), &json!("1/4 in")), "retyped: read again, to the same size");
         assert!(!same(&json!(2), &json!(3)));
+        assert!(same(&json!(true), &json!(true)) && !same(&json!(true), &json!(false)), "toggles: Pinned, Air assist");
     }
 }
