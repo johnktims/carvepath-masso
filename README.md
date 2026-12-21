@@ -72,6 +72,9 @@ current values.
 - **Job type**: single or double sided (rotary is planned).
 - **Job size**: width, height and thickness, in mm or inches; sizes take fractions (3/4, 1 1/2)
   and a unit of their own (19 mm). Every Carvepath form then takes the job's units.
+- **Cut-through allowance**: how far a cut may go below the material's underside, 1 mm (0.04 in)
+  unless changed. Export refuses, writing nothing, when a toolpath goes deeper into the bed than
+  that, and names each such toolpath and how far it goes. Designs from before it have the default.
 - **Z zero**: the material surface or the machine bed; for double-sided jobs, whether to zero off
   the same side for both.
 - **XY datum**: any corner or the centre, with an optional offset.
@@ -84,7 +87,8 @@ current values.
 Double-sided jobs need no side switching: a toolpath whose sketch faces up cuts side 1, and one
 whose sketch is on the underside (facing down) cuts side 2. Export writes a set of files for each
 side, with side 2 mirrored for the flip. It also warns, at the top of a side's first file, when a
-toolpath cuts into the bed or runs off the material.
+toolpath cuts into the bed (within the cut-through allowance) or runs off the material. Each side's
+depth is measured from its own face. Wrapped (rotary) jobs keep the cylinder's own limits.
 
 3D Roughing and 3D Finishing have a **Side** setting instead, since a body has no sketch to face
 down. Side 1 (the default, and every 3D toolpath made before) machines the body from above, as
@@ -313,7 +317,12 @@ the Job or Machine Setup, has changed since it was made. Click it, then **Redraw
 again from its settings, or press **Redraw changed** for all of them. Exported G-code
 is always made from the design as it is; only the drawing and time go stale. The status is checked
 whenever a Carvepath command runs (press **Toolpaths** to check now), and is blank for toolpaths
-made before 0.2.4 until they are redrawn. A toolpath that couldn't do all it was asked says what
+made before 0.2.4 until they are redrawn. After it, Status lists a toolpath's warnings against the
+material as the Job Setup is now: how far it cuts into the bed (and that export refuses it, past the
+cut-through allowance) and whether it goes outside the material. The toolpath commands return the
+same warnings in their reply's `warning`. Toolpaths made before this list them once redrawn.
+
+A toolpath that couldn't do all it was asked says what
 instead of Up to date, for example **1 of 2 shapes not cut: the 1/4 in end mill does not fit** when
 a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile leaves out whole shapes its
 tool doesn't fit in. The toolpath's reply says the same, and its exported files start with it as a

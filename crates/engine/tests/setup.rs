@@ -308,3 +308,47 @@ fn g_code_units_follow_the_job_s_until_a_machine_setup_is_saved() {
     // No setup at all: mm, as always.
     assert_eq!(Post::from_setup(&Setup::default(), 5.0).units, Units::Mm);
 }
+
+#[test]
+fn the_cut_through_allowance_refuses_only_deeper_cuts() {
+    let j = JobSetup { width: 120.0, height: 120.0, thickness: 9.0, ..JobSetup::default() };
+    assert_eq!(j.cut_through_allowance(), 1.0);
+    let cut = setup::Reach::of(&op("Cut", &[[46.8, 46.8, -18.5], [153.2, 153.2, -18.5]]));
+    let e = setup::check_cut_through([&cut], &j).unwrap_err();
+    assert!(e.starts_with("Cut cuts 9.50 mm into the bed"), "{e}");
+    assert!(e.contains("Nothing was written"), "{e}");
+    assert!(setup::check_cut_through([&cut], &JobSetup { cut_through: Some(10.0), ..j }).is_ok());
+    let through = setup::Reach::of(&op("Through", &[[50.0, 50.0, -9.5]]));
+    assert!(setup::check_cut_through([&through], &j).is_ok());
+    // The panel's words, and the program's comments unchanged.
+    assert_eq!(cut.brief(&j), vec!["cuts 9.50 mm into the bed, past the 1.00 mm allowance: export refuses it", "goes outside the material"]);
+    assert_eq!(through.brief(&j), vec!["cuts 0.50 mm into the bed"]);
+    assert_eq!(
+        cut.notes(&j),
+        vec![
+            "Cut cuts 9.50 mm into the bed (the material is 9.00 mm thick)",
+            "Cut goes outside the material (it spans X 46.8 to 153.2, Y 46.8 to 153.2 in the design)"
+        ]
+    );
+    // A laser marks the surface.
+    let mut beam = op("Beam", &[[1.0, 1.0, -20.0]]);
+    beam.tool.kind = carvepath_engine::ops::ToolKind::Laser;
+    assert!(setup::check_cut_through([&setup::Reach::of(&beam)], &j).is_ok());
+    // Inches: 0.04 in by default.
+    let inch = JobSetup { units: setup::JobUnits::In, ..j };
+    assert!((inch.cut_through_allowance() - 1.016).abs() < 1e-12);
+    // A negative allowance is refused.
+    assert!(JobSetup { cut_through: Some(-1.0), ..j }.check().is_err());
+}
+
+#[test]
+fn designs_from_before_the_allowance_read_as_the_default_and_save_unchanged() {
+    let old = serde_json::json!({ "width": 300.0, "height": 200.0, "thickness": 18.0 });
+    let j: JobSetup = serde_json::from_value(old).unwrap();
+    assert_eq!(j.cut_through, None);
+    assert_eq!(j.cut_through_allowance(), 1.0);
+    assert!(serde_json::to_value(j).unwrap().get("cut_through").is_none());
+    let set = JobSetup { cut_through: Some(2.5), ..j };
+    let back: JobSetup = serde_json::from_value(serde_json::to_value(set).unwrap()).unwrap();
+    assert_eq!(back.cut_through, Some(2.5));
+}

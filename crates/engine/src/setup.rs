@@ -136,6 +136,11 @@ pub struct JobSetup {
     /// of the size around it (see [`JobSetup::saved_for`]). None: width and height are as typed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typed_size: Option<[f64; 2]>,
+    /// How far a cut may go below the material's underside, mm (Cut-through allowance): Export
+    /// G-code refuses a toolpath that goes deeper. `None` (designs from before it, or left at the
+    /// default): 1 mm, or 0.04 in for a job in inches (see [`JobSetup::cut_through_allowance`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut_through: Option<f64>,
 }
 
 impl Default for JobSetup {
@@ -159,6 +164,7 @@ impl Default for JobSetup {
             model_position: None,
             model_gap: None,
             typed_size: None,
+            cut_through: None,
         }
     }
 }
@@ -193,6 +199,11 @@ impl JobSetup {
             _ => normal,
         }
     }
+    /// How far a cut may go below the material's underside, mm: the Job Setup's, else the
+    /// default for its units.
+    pub fn cut_through_allowance(&self) -> f64 {
+        self.cut_through.unwrap_or_else(|| default_cut_through(self.units))
+    }
     pub fn double_sided(&self) -> bool {
         self.job_type == JobType::DoubleSided
     }
@@ -208,6 +219,9 @@ impl JobSetup {
         if self.model_gap.is_some_and(|g| !(g.is_finite() && g >= 0.0)) {
             return Err("the model's gap must be 0 or more".into());
         }
+        if self.cut_through.is_some_and(|c| !(c.is_finite() && c >= 0.0)) {
+            return Err("the cut-through allowance must be 0 or more".into());
+        }
         if self.typed_size.is_some_and(|t| !t.iter().all(|v| v.is_finite() && *v > 0.0)) {
             return Err("the material's typed size must be more than 0".into());
         }
@@ -222,6 +236,14 @@ impl JobSetup {
             }
         }
         Ok(())
+    }
+}
+
+/// The Cut-through allowance a job has until one is set, mm: 1 mm, or 0.04 in.
+pub fn default_cut_through(units: JobUnits) -> f64 {
+    match units {
+        JobUnits::Mm => 1.0,
+        JobUnits::In => 0.04 * 25.4,
     }
 }
 
@@ -731,38 +753,112 @@ pub fn place_side(ops: &mut [Operation], job: &JobSetup, side: Side) {
     }
 }
 
+/// Where an operation's cuts reach, in design coordinates with Z measured from the face it cuts:
+/// how deep, and the XY its cutting moves span. Kept with each toolpath when it is made, so the
+/// Toolpaths panel can check it against the Job Setup as it is now without rebuilding it.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Reach {
+    /// The operation's name, as its warnings name it.
+    pub name: String,
+    /// The deepest point below the face it cuts, mm (0 or more).
+    pub deepest: f64,
+    /// The cutting moves' extent: [x min, y min, x max, y max], mm; `None` without any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<[f64; 4]>,
+    /// A laser's: it marks the surface, so it never cuts the bed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub laser: bool,
+}
+
+impl Reach {
+    pub fn of(o: &Operation) -> Reach {
+        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for m in o.passes.iter().flat_map(|p| &p.moves).filter(|m| !m.rapid) {
+            for i in 0..2 {
+                lo[i] = lo[i].min(m.to[i]);
+                hi[i] = hi[i].max(m.to[i]);
+            }
+        }
+        let span = (lo[0] <= hi[0]).then_some([lo[0], lo[1], hi[0], hi[1]]);
+        Reach { name: o.name.clone(), deepest: o.deepest(), span, laser: o.is_laser() }
+    }
+    /// How far it cuts below the material's underside, mm, if it does.
+    pub fn into_bed(&self, job: &JobSetup) -> Option<f64> {
+        (self.deepest > job.thickness + 1e-6).then_some(self.deepest - job.thickness)
+    }
+    /// How far it cuts below the material's underside, mm, when that is past the Job Setup's
+    /// Cut-through allowance (lasers never are).
+    pub fn past_allowance(&self, job: &JobSetup) -> Option<f64> {
+        self.into_bed(job).filter(|_| !self.laser && self.deepest > job.thickness + job.cut_through_allowance() + 1e-6)
+    }
+    /// Whether its cutting moves leave the material.
+    pub fn off_material(&self, job: &JobSetup) -> bool {
+        let tol = 1e-3;
+        self.span
+            .is_some_and(|[x0, y0, x1, y1]| x0 < job.x - tol || y0 < job.y - tol || x1 > job.x + job.width + tol || y1 > job.y + job.height + tol)
+    }
+    /// Its warnings against the material, as the exported program's comments give them.
+    pub fn notes(&self, job: &JobSetup) -> Vec<String> {
+        let mut notes = Vec::new();
+        if let Some(d) = self.into_bed(job) {
+            notes.push(format!("{} cuts {:.2} mm into the bed (the material is {:.2} mm thick)", self.name, d, job.thickness));
+        }
+        if let (Some([x0, y0, x1, y1]), true) = (self.span, self.off_material(job)) {
+            notes
+                .push(format!("{} goes outside the material (it spans X {:.1} to {:.1}, Y {:.1} to {:.1} in the design)", self.name, x0, x1, y0, y1));
+        }
+        notes
+    }
+    /// Its warnings in a few words, in the job's units, for the Toolpaths panel's Status.
+    pub fn brief(&self, job: &JobSetup) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(d) = self.into_bed(job) {
+            out.push(match self.past_allowance(job) {
+                Some(_) => format!(
+                    "cuts {} into the bed, past the {} allowance: export refuses it",
+                    length_words(d, job.units),
+                    length_words(job.cut_through_allowance(), job.units)
+                ),
+                None => format!("cuts {} into the bed", length_words(d, job.units)),
+            });
+        }
+        if self.off_material(job) {
+            out.push("goes outside the material".into());
+        }
+        out
+    }
+}
+
+/// A length in the job's units, for messages: 9.50 mm, 0.374 in.
+pub fn length_words(mm: f64, units: JobUnits) -> String {
+    match units {
+        JobUnits::Mm => format!("{mm:.2} mm"),
+        JobUnits::In => format!("{:.3} in", mm / 25.4),
+    }
+}
+
 /// Warnings about the job against its material: cuts through the bottom, or outside it.
 pub fn check_against(ops: &[Operation], job: &JobSetup) -> Vec<String> {
-    let mut notes = Vec::new();
-    for o in ops {
-        let deepest = o.deepest();
-        if deepest > job.thickness + 1e-6 {
-            notes.push(format!("{} cuts {:.2} mm into the bed (the material is {:.2} mm thick)", o.name, deepest - job.thickness, job.thickness));
-        }
-        let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-        for p in &o.passes {
-            for m in &p.moves {
-                if m.rapid {
-                    continue;
-                }
-                for i in 0..2 {
-                    lo[i] = lo[i].min(m.to[i]);
-                    hi[i] = hi[i].max(m.to[i]);
-                }
-            }
-        }
-        if lo[0] <= hi[0] {
-            let tol = 1e-3;
-            let out = lo[0] < job.x - tol || lo[1] < job.y - tol || hi[0] > job.x + job.width + tol || hi[1] > job.y + job.height + tol;
-            if out {
-                notes.push(format!(
-                    "{} goes outside the material (it spans X {:.1} to {:.1}, Y {:.1} to {:.1} in the design)",
-                    o.name, lo[0], hi[0], lo[1], hi[1]
-                ));
-            }
-        }
+    ops.iter().flat_map(|o| Reach::of(o).notes(job)).collect()
+}
+
+/// Refuse operations that cut deeper below the material than the Job Setup's Cut-through
+/// allowance: the reason names each and how far it goes.
+pub fn check_cut_through<'a>(reaches: impl IntoIterator<Item = &'a Reach>, job: &JobSetup) -> Result<(), String> {
+    let deep: Vec<String> = reaches
+        .into_iter()
+        .filter_map(|r| r.past_allowance(job).map(|d| format!("{} cuts {} into the bed", r.name, length_words(d, job.units))))
+        .collect();
+    if deep.is_empty() {
+        return Ok(());
     }
-    notes
+    Err(format!(
+        "{}: deeper than the material ({} thick) and its {} cut-through allowance. Nothing was written. \
+         Make the material thicker in Setup › Job Setup and redraw, cut less deep, or raise the Job Setup's Cut-through allowance",
+        deep.join("; "),
+        length_words(job.thickness, job.units),
+        length_words(job.cut_through_allowance(), job.units)
+    ))
 }
 
 /// How the program is written, in machine coordinates.

@@ -664,6 +664,10 @@ pub fn job_setup_from_form(p: &Value, base: &setup::JobSetup) -> Result<setup::J
         model_gap: Some(len("model_gap", base.model_gap.unwrap_or(0.0))?),
         // As typed: the caller saves it for the Machine Setup (`JobSetup::saved_for`).
         typed_size: None,
+        // Kept only when it isn't the default for the job's units, so a job left at the default
+        // keeps following them (1 mm, or 0.04 in).
+        cut_through: Some(len("cut_through", base.cut_through.unwrap_or_else(|| setup::default_cut_through(units)))?)
+            .filter(|c| (c - setup::default_cut_through(units)).abs() > 1e-9),
     };
     j.check().map_err(|e| bad("material", e))?;
     Ok(j)

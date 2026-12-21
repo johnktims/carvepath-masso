@@ -104,7 +104,7 @@ pub fn refresh() -> Result<(), PluginError> {
             None => total.1 += 1,
         }
         data.push(d(row("time"), UiValue::Text(secs.map(carvepath_engine::estimate::duration_text).unwrap_or_default())));
-        data.push(d(row("status"), UiValue::Text(status(&job, t, &st, &mut seen))));
+        data.push(d(row("status"), UiValue::Text(status_text(&job, t, &st, &mut seen))));
     }
     // The whole job's time, as a last row (not a toolpath: picking it picks nothing).
     if !job.toolpaths.is_empty() {
@@ -171,6 +171,34 @@ fn status(
     }
 }
 
+/// Where a toolpath, as it was last made, cuts into the bed or off the material of the Job Setup
+/// as it is now, in a few words: "Cut: cuts 9.50 mm into the bed, past the 1.00 mm allowance:
+/// export refuses it". Empty for a toolpath made before Carvepath kept where it reaches.
+fn material_notes(job: &carvepath_engine::job::Job, def: &carvepath_engine::job::ToolpathDef, st: &setup::Setup) -> Vec<String> {
+    let (Some(j), Some(reach)) = (crate::planar_job(st), job.reach.get(&def.name)) else { return Vec::new() };
+    reach
+        .iter()
+        .flat_map(|r| {
+            let named = r.name != def.name;
+            r.brief(&j).into_iter().map(move |b| if named { format!("{}: {b}", r.name) } else { b })
+        })
+        .collect()
+}
+
+/// The Status column: whether the toolpath matches the design, then its warnings against the
+/// material.
+fn status_text(
+    job: &carvepath_engine::job::Job,
+    def: &carvepath_engine::job::ToolpathDef,
+    st: &setup::Setup,
+    seen: &mut std::collections::HashMap<String, String>,
+) -> String {
+    let mut parts: Vec<String> = vec![status(job, def, st, seen)];
+    parts.retain(|p| !p.is_empty());
+    parts.extend(material_notes(job, def, st));
+    parts.join(" · ")
+}
+
 /// Redraw the panel after the toolpaths or the setup changed, if it can be: a dialog's live
 /// preview has no panel to draw in, and a missing panel is no reason to fail the change.
 pub fn refresh_quietly() {
@@ -196,7 +224,15 @@ pub fn open() -> Result<Value, PluginError> {
     let list: Vec<Value> = job
         .toolpaths
         .iter()
-        .map(|t| json!({ "name": t.name, "time": time_of(&job, t, &st, &times).map(carvepath_engine::estimate::duration_text), "status": status(&job, t, &st, &mut seen) }))
+        .map(|t| {
+            let warning = Some(material_notes(&job, t, &st).join("; ")).filter(|w| !w.is_empty());
+            json!({
+                "name": t.name,
+                "time": time_of(&job, t, &st, &times).map(carvepath_engine::estimate::duration_text),
+                "status": status_text(&job, t, &st, &mut seen),
+                "warning": warning,
+            })
+        })
         .collect();
     let known: Vec<f64> = job.toolpaths.iter().filter_map(|t| time_of(&job, t, &st, &times)).collect();
     let total = total_text(known.iter().sum(), job.toolpaths.len() - known.len());

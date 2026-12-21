@@ -121,6 +121,12 @@
               "description": "Thickness (Z): a number in the job's units, a fraction (3/4, 1 1/2) or with its unit (19 mm, 3/4 in)",
               "title": "Thickness (Z)"
             },
+            "cut_through": {
+              "type": "string",
+              "default": "1",
+              "description": "How far a cut may go below the material's underside. Export G-code refuses a toolpath that cuts deeper into the bed than this (1 mm, 0.04 in, unless changed)",
+              "title": "Cut-through allowance"
+            },
             "material": {
               "type": "string",
               "default": "",
