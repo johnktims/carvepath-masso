@@ -344,6 +344,15 @@ fn side_ops(all: &[(Operation, Side, String)], side: Side, setup: &Setup) -> (Ve
     (ops, names, warnings)
 }
 
+/// A cut deeper into the bed than the Job Setup's Cut-through allowance stops the export: a
+/// comment in the file is easy to miss. Each side's operations are measured from their own face;
+/// a two-blank inlay's plug is cut from a blank of its own, not the job's material.
+fn cut_through_ok(all: &[(Operation, Side, String)], pairs: &Pairs, job: &JobSetup) -> Result<(), PluginError> {
+    let reaches: Vec<_> =
+        all.iter().filter(|(_, _, filed)| pairs.blank(filed) != Some(Blank::Plug)).map(|(o, _, _)| carvepath_engine::setup::Reach::of(o)).collect();
+    carvepath_engine::setup::check_cut_through(&reaches, job).map_err(|e| bad("job", e))
+}
+
 /// A G-code program: the notes (warnings already marked as such) as comments, then the operations.
 fn program(ops: &[Operation], notes: &[String], title: &str, setup: &Setup, side: Side, only: Option<&str>) -> String {
     // Without a Machine Setup: 5 mm clearance, as a new Machine Setup starts with.
@@ -633,6 +642,10 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
     }
     if let Some(job) = &setup.job {
         lasers_within(all.iter().map(|(o, _, n)| (o, n.as_str())), job)?;
+        // A wrapped job has the cylinder's own limits.
+        if !wrapped {
+            cut_through_ok(&all, &pairs, job)?;
+        }
     }
     let double = setup.job.is_some_and(|j| j.double_sided());
     let sides: &[Side] = if double { &[Side::One, Side::Two] } else { &[Side::One] };
@@ -886,6 +899,40 @@ mod tests {
         )
         .unwrap();
         assert!(error_text(&wrapped_engrave_geometry(&def, &closed).unwrap_err()).contains("only open"));
+    }
+
+    #[test]
+    fn a_cut_past_the_allowance_stops_the_export() {
+        use carvepath_engine::ops::{Move, Pass, Tool};
+        let op = |name: &str, z: f64| Operation {
+            name: name.into(),
+            tool: Tool { kind: ToolKind::EndMill, diameter: 6.0, ..Tool::default() },
+            passes: vec![Pass { moves: vec![Move { to: [60.0, 60.0, z], rapid: false }] }],
+            warnings: Vec::new(),
+            dwell_s: 0.0,
+        };
+        let job = JobSetup { width: 120.0, height: 120.0, thickness: 9.0, ..JobSetup::default() };
+        let all = vec![(op("Cut", -18.5), Side::One, "Cut".to_string()), (op("Pocket", -3.0), Side::One, "Pocket".to_string())];
+        let e = error_text(&cut_through_ok(&all, &Pairs::default(), &job).unwrap_err());
+        assert!(e.contains("Cut cuts 9.50 mm into the bed") && !e.contains("Pocket"), "{e}");
+        // Within the allowance: exported, with the program's comment.
+        assert!(cut_through_ok(&all, &Pairs::default(), &JobSetup { cut_through: Some(10.0), ..job }).is_ok());
+        let through = vec![(op("Cut", -9.5), Side::One, "Cut".to_string())];
+        assert!(cut_through_ok(&through, &Pairs::default(), &job).is_ok());
+        // A side-2 cut against its own face, the same as side 1's.
+        let under = vec![(op("Under", -10.5), Side::Two, "Under".to_string())];
+        assert!(error_text(&cut_through_ok(&under, &Pairs::default(), &job).unwrap_err()).contains("Under cuts 1.50 mm"));
+        // An inch job: its default is 0.04 in, and the message is in inches.
+        let inch = JobSetup { units: carvepath_engine::setup::JobUnits::In, thickness: 12.7, ..job };
+        let shallow = vec![(op("Cut", -13.7), Side::One, "Cut".to_string())];
+        assert!(cut_through_ok(&shallow, &Pairs::default(), &inch).is_ok(), "1.0 mm is inside 0.04 in");
+        let deep = vec![(op("Cut", -13.8), Side::One, "Cut".to_string())];
+        assert!(error_text(&cut_through_ok(&deep, &Pairs::default(), &inch).unwrap_err()).contains("Cut cuts 0.043 in into the bed"));
+        // A two-blank inlay's plug is cut from its own blank.
+        let mut pairs = Pairs::default();
+        pairs.blanks.insert("Inlay - plug blank".into(), (Blank::Plug, Vec::new()));
+        let plug = vec![(op("Inlay plug", -12.0), Side::One, "Inlay - plug blank".to_string())];
+        assert!(cut_through_ok(&plug, &pairs, &job).is_ok());
     }
 
     #[test]

@@ -565,20 +565,47 @@ fn draw_wrapped(job: &Job, st: &setup::Setup, name: &str) -> Result<Value, Plugi
     Ok(reply)
 }
 
-fn summary(ops: &[Operation]) -> Value {
+/// Each operation's summary, its warnings with those against the material (`placed`: the
+/// operations that cut the job's material, by name, in the design's coordinates).
+fn summary(ops: &[Operation], placed: &[Operation], st: &setup::Setup) -> Value {
+    let job = planar_job(st);
     json!(
         ops.iter()
-            .map(|o| json!({
-                "operation": o.name,
-                "tool": o.tool.name(),
-                "chip_load_mm": o.tool.chip_load().map(|c| (c * 10000.0).round() / 10000.0),
-                "warning": Some(setup::check_tools(std::slice::from_ref(o)).join("; ")).filter(|w| !w.is_empty()),
-                "passes": o.passes.len(),
-                "deepest_mm": (o.deepest() * 1000.0).round() / 1000.0,
-                "cut_length_mm": (o.cut_length() * 10.0).round() / 10.0,
-            }))
+            .map(|o| {
+                let mut w = setup::check_tools(std::slice::from_ref(o));
+                if let (Some(j), Some(at)) = (&job, placed.iter().find(|p| p.name == o.name)) {
+                    w.extend(setup::Reach::of(at).notes(j));
+                }
+                json!({
+                    "operation": o.name,
+                    "tool": o.tool.name(),
+                    "chip_load_mm": o.tool.chip_load().map(|c| (c * 10000.0).round() / 10000.0),
+                    "warning": Some(w.join("; ")).filter(|w| !w.is_empty()),
+                    "passes": o.passes.len(),
+                    "deepest_mm": (o.deepest() * 1000.0).round() / 1000.0,
+                    "cut_length_mm": (o.cut_length() * 10.0).round() / 10.0,
+                })
+            })
             .collect::<Vec<_>>()
     )
+}
+
+/// The Job Setup a toolpath's depth and extent are checked against: a planar job's (a wrapped
+/// job has the cylinder's own limits).
+pub(crate) fn planar_job(st: &setup::Setup) -> Option<setup::JobSetup> {
+    st.job.filter(|_| st.machine.is_none_or(|m| m.wrap_diameter.is_none()))
+}
+
+/// A saved toolpath's warnings against the material, for its reply's `warning`: cuts into the
+/// bed and off the material, and whether Export G-code will refuse it.
+fn material_warning(ops: &[Operation], st: &setup::Setup) -> Option<String> {
+    let j = planar_job(st)?;
+    let reaches: Vec<setup::Reach> = ops.iter().map(setup::Reach::of).collect();
+    let mut w: Vec<String> = reaches.iter().flat_map(|r| r.notes(&j)).collect();
+    if let Err(e) = setup::check_cut_through(&reaches, &j) {
+        w.push(format!("Export G-code will refuse it: {e}"));
+    }
+    Some(w.join("; ")).filter(|w| !w.is_empty())
 }
 
 /// The design's toolpaths for a reply, each with what it is made from under `source`.
@@ -631,8 +658,9 @@ fn new_def(job: &Job, kind: Kind, p: &Value, sketch: String, profiles: Vec<usize
 
 /// Save `def` in the design's list together with `values` (images or models it keeps, the setup)
 /// in one write, then draw it (`shown`, in `plane`'s coordinates) or delete an earlier drawing.
-/// Save a toolpath, with how long its `ops` take as a file of their own, and draw it (`shown`)
-/// or remove its drawing.
+/// Save a toolpath, with how long its `ops` take as a file of their own and where they reach
+/// (`placed`, cut on `side`: the same operations in the design's coordinates), and draw it
+/// (`shown`) or remove its drawing.
 fn store(
     job: &mut Job,
     st: &setup::Setup,
@@ -640,11 +668,13 @@ fn store(
     ops: &[Operation],
     mut values: Map<String, Value>,
     shown: Option<(Vec<Operation>, Plane)>,
-    side: setup::Side,
+    (side, placed): (setup::Side, &[Operation]),
 ) -> Result<Value, PluginError> {
     let name = def.name.clone();
     job.upsert(def);
     job.seconds.insert(name.clone(), setup::estimate_ops(ops, st, side).seconds);
+    // Where it reaches, for the Toolpaths panel to check against the Job Setup as it changes.
+    job.reach.insert(name.clone(), placed.iter().map(setup::Reach::of).collect());
     // What it was made from, to tell later when the design has moved on (see the Toolpaths panel).
     if let Some(def) = job.toolpaths.iter().find(|t| t.name == name)
         && let Ok(f) = carvepath_engine::job::sources_fingerprint(def, st, &mut Default::default(), engine_run)
@@ -760,11 +790,12 @@ fn save_image_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, P
         None
     };
     let name = def.name.clone();
-    let preview = store(&mut job, &st, def, &ops, values, shown, setup::Side::One)?;
+    let preview = store(&mut job, &st, def, &ops, values, shown, (setup::Side::One, &ops))?;
     Ok(json!({
         "saved": name,
         "image": { "file": place.image, "kept_pixels": [g.w, g.h], "size_mm": [place.width, (place.height(&g) * 1000.0).round() / 1000.0], "at": [place.x, place.y] },
-        "operations": summary(&ops),
+        "operations": summary(&ops, &ops, &st),
+        "warning": material_warning(&ops, &st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "source"),
     }))
@@ -847,7 +878,7 @@ fn save_relief(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginErr
         None
     };
     let name = def.name.clone();
-    let preview = store(&mut job, &st, def, &ops, values, shown, side)?;
+    let preview = store(&mut job, &st, def, &ops, values, shown, (side, &ops))?;
     let read_by = match rm.by {
         relief::ReadBy::Mesh => "mesh",
         relief::ReadBy::Rays => "rays (kept in the design for export)",
@@ -859,7 +890,8 @@ fn save_relief(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginErr
         "side": src.side.number(),
         "model_samples": { "grid": [hm.nx, hm.ny], "spacing_mm": (hm.d * 10000.0).round() / 10000.0, "read_by": read_by },
         "note": rm.note,
-        "operations": summary(&ops),
+        "operations": summary(&ops, &ops, &st),
+        "warning": material_warning(&ops, &st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "source"),
     }))
@@ -970,12 +1002,21 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
     // Compute now: it checks the settings against the geometry before saving.
     let ops = compute(&def, &sketch).map_err(|e| bad("settings", e.to_string()))?;
     let name = def.name.clone();
+    // In the design's coordinates, as Export G-code reads them, for the warnings against the
+    // material (a sketch off the XY plane is refused there).
+    // A two-blank inlay's plug is cut from its own blank, as Export G-code checks it.
+    let mut placed: Vec<Operation> = ops.iter().filter(|o| job::cuts_job_material(&def, o)).cloned().collect();
+    let placed = match job::to_machine(&mut placed, plane.origin, plane.x_dir, plane.y_dir) {
+        Ok(()) => placed,
+        Err(_) => Vec::new(),
+    };
     let shown = flag(p, "preview", true).then(|| (ops.clone(), plane));
-    let preview = store(&mut job, &st, def, &ops, Map::new(), shown, setup::Side::One)?;
+    let preview = store(&mut job, &st, def, &ops, Map::new(), shown, (setup::Side::One, &placed))?;
     Ok(json!({
         "saved": name,
         "sketch": sketch.name,
-        "operations": summary(&ops),
+        "operations": summary(&ops, &placed, &st),
+        "warning": material_warning(&placed, &st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "sketch"),
     }))
@@ -1451,6 +1492,7 @@ fn setup_summary(s: &setup::Setup) -> Value {
         "job_type": word(j.job_type),
         "xy_datum": format!("{}{} (at {}, {} in the design)", word(j.datum), if j.use_offset { format!(", offset {} {}", f(j.offset_x), f(j.offset_y)) } else { String::new() }, f(ox), f(oy)),
         "z_zero": word(j.z_zero),
+        "cut_through": f(j.cut_through_allowance()),
         "clearance_z1": f(m.safe_z),
         "plunge_z2": m.plunge_gap.map_or("from Z1".to_string(), f),
         "home": format!("X {} Y {}, Z {} above the material{}", f(m.home_x), f(m.home_y), f(m.home_z), if m.return_home { ", returns there" } else { "" }),
@@ -1526,6 +1568,7 @@ fn job_setup_fields(s: &setup::Setup, values: &Value) -> Value {
     let mut o = json!({
         "job_type": d(json!(word(j.job_type))), "units": d(json!(word(j.units))),
         "width": l(j.width), "height": l(j.height), "thickness": l(j.thickness),
+        "cut_through": l(j.cut_through.unwrap_or_else(|| setup::default_cut_through(shown))),
         "material_x": l(j.x), "material_y": l(j.y),
         "xy_datum": d(json!(word(j.datum))), "use_offset": d(json!(j.use_offset)),
         "datum_offset_x": l(j.offset_x), "datum_offset_y": l(j.offset_y),

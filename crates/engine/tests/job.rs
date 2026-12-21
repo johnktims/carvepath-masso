@@ -1051,3 +1051,24 @@ fn a_separate_pocket_and_plug_must_still_fit_each_other() {
     let elsewhere = ToolpathDef { profiles: vec![1], ..plug };
     assert!(inlay_pairs_match(&[pocket(4.0, 3.8), elsewhere]).is_ok());
 }
+
+#[test]
+fn a_pair_s_plug_is_not_checked_against_the_job_s_material() {
+    use carvepath_engine::setup::{JobSetup, Reach, check_cut_through};
+    // A 6 mm job, a 5 mm pocket, 0.2 mm glue gap and 3 mm surface clearance: the
+    // plug's floor is 7.8 mm below its own blank's top, past 6 mm + 1 mm, yet export writes it.
+    let sketch = l_sketch();
+    let (p, v, c) = shop_tools();
+    let def = inlay_def("Fit", InlayParams::from_gaps(5.0, 0.2, 3.0, 4.0), p, v, Some(c), InlayPart::Pair);
+    let ops = compute(&def, &sketch).unwrap();
+    let job = JobSetup { thickness: 6.0, width: 1000.0, height: 1000.0, x: -500.0, y: -500.0, ..JobSetup::default() };
+    let all: Vec<Reach> = ops.iter().map(Reach::of).collect();
+    assert!(check_cut_through(&all, &job).unwrap_err().contains("Fit - plug"), "the plug alone is past the allowance");
+    let own: Vec<Reach> = ops.iter().filter(|o| cuts_job_material(&def, o)).map(Reach::of).collect();
+    assert_eq!(own.len(), 2, "the pocket's clearing and V-carve");
+    assert!(check_cut_through(&own, &job).is_ok());
+    assert!(own.iter().all(|r| r.brief(&job).is_empty()), "the 5 mm pocket is inside the 6 mm material");
+    // Any other toolpath's operations all cut the job's material.
+    let both = inlay_def("Fit", InlayParams::from_gaps(5.0, 0.2, 3.0, 4.0), p, shop_tools().1, Some(shop_tools().2), InlayPart::Both);
+    assert!(ops.iter().all(|o| cuts_job_material(&both, o)));
+}

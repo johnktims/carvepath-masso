@@ -6,6 +6,17 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: Job Setup's **Cut-through allowance**, how far a cut may go below the material's underside
+  (default 1 mm, or 0.04 in for a job in inches; designs from before it read as the default).
+  Export G-code now refuses, writing nothing, when an exported toolpath cuts deeper than the
+  material's thickness plus the allowance, naming each such toolpath and how far it goes. A cut
+  within the allowance exports with the program's comment as before; a filtered export is checked
+  only for the toolpaths it writes. Each side of a double-sided job is measured from its own face,
+  a two-blank inlay's plug is left to its own blank, and wrapped jobs keep their own limits.
+- Added: the Toolpaths panel's Status lists each toolpath's bed and off-material warnings against
+  the Job Setup as it is now, before export, and the toolpath commands return them in their
+  reply's `warning`. Going outside the material stays a warning.
+
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the

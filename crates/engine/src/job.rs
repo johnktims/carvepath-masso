@@ -344,6 +344,10 @@ pub struct Job {
     /// differs is out of date: its drawing and time no longer match the design.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub sources: std::collections::BTreeMap<String, String>,
+    /// Where each toolpath's operations reach, in design coordinates, as when it was made: for
+    /// the Toolpaths panel to check against the Job Setup as it is now. By toolpath name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reach: std::collections::BTreeMap<String, Vec<crate::setup::Reach>>,
 }
 
 /// The single Profile or Pocket eligible for a wrapped path preview. The exporter separately
@@ -480,6 +484,7 @@ impl Job {
         for n in &gone {
             self.seconds.remove(n);
             self.sources.remove(n);
+            self.reach.remove(n);
         }
         gone
     }
@@ -488,6 +493,7 @@ impl Job {
         self.toolpaths.retain(|t| t.name != name);
         self.seconds.remove(name);
         self.sources.remove(name);
+        self.reach.remove(name);
         n != self.toolpaths.len()
     }
     /// How long a toolpath takes as a file of its own, seconds, if that was worked out.
@@ -643,6 +649,12 @@ pub fn inlay_blank(def: &ToolpathDef, op: &Operation) -> Option<Blank> {
     } else {
         None
     }
+}
+
+/// Whether an operation cuts the Job Setup's material, so is checked against its thickness and
+/// edges: all but a two-blank inlay's plug, which is cut from a blank of its own.
+pub fn cuts_job_material(def: &ToolpathDef, op: &Operation) -> bool {
+    inlay_blank(def, op) != Some(Blank::Plug)
 }
 
 /// What the files of a two-blank inlay say about their blanks, at the top.
@@ -1197,7 +1209,9 @@ pub fn sources_fingerprint(
         }
         None => source,
     };
-    let st = serde_json::json!({ "job": setup.job, "machine": setup.machine });
+    // The Cut-through allowance changes no toolpath: leave it out, so setting it marks none Changed.
+    let job = setup.job.map(|j| crate::setup::JobSetup { cut_through: None, ..j });
+    let st = serde_json::json!({ "job": job, "machine": setup.machine });
     Ok(fnv_hex(&format!("{source}|{st}")))
 }
 
