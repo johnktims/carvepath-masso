@@ -322,6 +322,12 @@ material as the Job Setup is now: how far it cuts into the bed (and that export 
 cut-through allowance) and whether it goes outside the material. The toolpath commands return the
 same warnings in their reply's `warning`. Toolpaths made before this list them once redrawn.
 
+A toolpath that couldn't do all it was asked says what
+instead of Up to date, for example **1 of 2 shapes not cut: the 1/4 in end mill does not fit** when
+a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile leaves out whole shapes its
+tool doesn't fit in. The toolpath's reply says the same, and its exported files start with it as a
+WARNING. A narrow neck in a shape that is otherwise cut is not counted.
+
 ## Export
 
 Export the program with the **Export G-code** button (or **File › Export**), into a folder or a

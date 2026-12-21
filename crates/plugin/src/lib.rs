@@ -675,6 +675,8 @@ fn store(
     job.seconds.insert(name.clone(), setup::estimate_ops(ops, st, side).seconds);
     // Where it reaches, for the Toolpaths panel to check against the Job Setup as it changes.
     job.reach.insert(name.clone(), placed.iter().map(setup::Reach::of).collect());
+    // What it couldn't do (shapes the tool does not fit in), for the Toolpaths panel's Status.
+    job.set_warnings(&name, ops);
     // What it was made from, to tell later when the design has moved on (see the Toolpaths panel).
     if let Some(def) = job.toolpaths.iter().find(|t| t.name == name)
         && let Ok(f) = carvepath_engine::job::sources_fingerprint(def, st, &mut Default::default(), engine_run)

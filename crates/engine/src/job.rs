@@ -348,6 +348,10 @@ pub struct Job {
     /// the Toolpaths panel to check against the Job Setup as it is now. By toolpath name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reach: std::collections::BTreeMap<String, Vec<crate::setup::Reach>>,
+    /// What each toolpath couldn't do as asked when it was made (shapes the tool does not fit
+    /// in, say), for the Toolpaths panel. By toolpath name; none kept for a toolpath without.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub warnings: std::collections::BTreeMap<String, String>,
 }
 
 /// The single Profile or Pocket eligible for a wrapped path preview. The exporter separately
@@ -485,6 +489,7 @@ impl Job {
             self.seconds.remove(n);
             self.sources.remove(n);
             self.reach.remove(n);
+            self.warnings.remove(n);
         }
         gone
     }
@@ -494,11 +499,31 @@ impl Job {
         self.seconds.remove(name);
         self.sources.remove(name);
         self.reach.remove(name);
+        self.warnings.remove(name);
         n != self.toolpaths.len()
     }
     /// How long a toolpath takes as a file of its own, seconds, if that was worked out.
     pub fn time(&self, name: &str) -> Option<f64> {
         self.toolpaths.iter().any(|t| t.name == name).then(|| self.seconds.get(name).copied()).flatten()
+    }
+    /// What a toolpath couldn't do as asked when it was made, if anything.
+    pub fn warning(&self, name: &str) -> Option<&str> {
+        self.toolpaths.iter().any(|t| t.name == name).then(|| self.warnings.get(name).map(String::as_str)).flatten()
+    }
+    /// Keep what `ops`, a toolpath's operations, couldn't do as asked (their `warnings`), or
+    /// forget an earlier toolpath's when they did it all.
+    pub fn set_warnings(&mut self, name: &str, ops: &[Operation]) {
+        let several = ops.len() > 1;
+        let text = ops
+            .iter()
+            .flat_map(|o| o.warnings.iter().map(move |w| if several { format!("{}: {w}", o.name) } else { w.clone() }))
+            .collect::<Vec<_>>()
+            .join("; ");
+        if text.is_empty() {
+            self.warnings.remove(name);
+        } else {
+            self.warnings.insert(name.to_string(), text);
+        }
     }
     /// Whether a toolpath is out of date, given what its sources' fingerprint is now: None when
     /// it was made before fingerprints were kept.
