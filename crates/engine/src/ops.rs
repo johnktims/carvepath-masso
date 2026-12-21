@@ -722,8 +722,12 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         let near = last + p.step + 1e-3;
         // The shape's holes before its outline, so the part is still held while they are cut:
         // the most deeply nested loops first, each level's passes down and then its final pass.
-        // A shape without holes keeps one level, and today's order.
+        // A shape without holes keeps one level, and today's order, even where the cutter bridges
+        // a narrow opening and its offset has a loop inside another.
         let nest = |l: &[(Vec<P2>, bool)]| -> Vec<usize> {
+            if region.holes.is_empty() {
+                return vec![0; l.len()];
+            }
             let rings: Vec<Vec<P2>> = l.iter().map(|(r, _)| r.clone()).collect();
             rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
         };

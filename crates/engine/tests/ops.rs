@@ -1231,3 +1231,22 @@ fn a_profile_with_tabs_and_a_final_pass_cuts_the_hole_and_its_final_pass_first()
         assert!(nest[0] == 1 && nest.windows(2).all(|w| w[0] >= w[1]), "{side:?}: {nest:?}");
     }
 }
+
+/// A C whose 4 mm opening a 6.35 mm cutter bridges: one closed contour, no holes, yet its outside
+/// offset has a loop inside the outline.
+fn bridged_c() -> Region {
+    let pts = [[20, 20], [100, 20], [100, 58], [85, 58], [85, 35], [35, 35], [35, 85], [85, 85], [85, 62], [100, 62], [100, 100], [20, 100]];
+    Region { outer: pts.iter().map(|&[x, y]| [x as f64, y as f64]).collect(), holes: vec![] }
+}
+
+#[test]
+fn a_profile_of_a_shape_without_holes_keeps_its_order_where_the_offset_nests_a_loop() {
+    let op = profile(&[bridged_c()], &washer_params()).unwrap();
+    assert_eq!(op.passes.len(), 12);
+    // The offset nests one loop in the other, but the pick has no holes: the outline (out to
+    // X 103.175) is cut first, as before, then the loop inside it.
+    assert_eq!(pass_nesting(&op), [vec![0; 6], vec![1; 6]].concat());
+    let max_x = |p: &Pass| p.moves.iter().map(|m| m.to[0]).fold(f64::MIN, f64::max);
+    assert!(op.passes[..6].iter().all(|p| (max_x(p) - 103.175).abs() < 1e-6));
+    assert!(op.passes[6..].iter().all(|p| max_x(p) < 90.0));
+}

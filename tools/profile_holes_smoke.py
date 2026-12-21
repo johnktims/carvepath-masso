@@ -120,6 +120,11 @@ with tempfile.TemporaryDirectory() as folder:
         "letter-o": lambda: sk("T", step("sketch.text", text="O", at=[40, 40], height=60))
         + [step("carvepath.profile", profiles=pick("T", 0), name="O", tool="T2", depth=6, side="outside")],
         # Unchanged: no holes, and a hole pocketed rather than profiled.
+        # One closed contour, no holes, whose 4 mm opening the cutter bridges: its offset nests a
+        # loop, and main's order must stay.
+        "bridged-c": lambda: sk("C", step("sketch.line", closed=True, points=[
+            [20, 20], [100, 20], [100, 58], [85, 58], [85, 35], [35, 35], [35, 85], [85, 85], [85, 62], [100, 62], [100, 100], [20, 100]]))
+        + [step("carvepath.profile", profiles=pick("C", 0), name="C", **cut)],
         "square": lambda: sk("S", step("sketch.rectangle.two_point", p0=[50, 50], p1=[150, 150]))
         + [step("carvepath.profile", profiles=pick("S", 0), name="Cut", tabs=4, **cut)],
         "ring-pocket": lambda: sk("W", circle([60, 60], 30), circle([60, 60], 10))
@@ -142,7 +147,7 @@ with tempfile.TemporaryDirectory() as folder:
         run(f"fresh-{name}", setup() + designs[name]() + [export(f"fresh-{name}.zip")])
         assert program(f"fresh-{name}.zip") == new[name], f"{name}: fresh and upgraded exports differ"
 
-    for name in ("square", "ring-pocket"):
+    for name in ("square", "ring-pocket", "bridged-c"):
         assert new[name] == old[name], f"{name}: not byte for byte main"
 
     report = []
@@ -178,4 +183,4 @@ with tempfile.TemporaryDirectory() as folder:
     for line in report:
         print(line)
     print("SolidCraft 0.63: holes before outlines, same passes as main reordered; main-saved designs upgrade; "
-          "no-hole profile and ring pocket byte for byte main")
+          "no-hole profiles (square, bridged C) and ring pocket byte for byte main")
