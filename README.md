@@ -331,7 +331,11 @@ the Job or Machine Setup, has changed since it was made. Click it, then **Redraw
 again from its settings, or press **Redraw changed** for all of them. Exported G-code
 is always made from the design as it is; only the drawing and time go stale. The status is checked
 whenever a Carvepath command runs (press **Toolpaths** to check now), and is blank for toolpaths
-made before 0.2.4 until they are redrawn.
+made before 0.2.4 until they are redrawn. A toolpath that couldn't do all it was asked says what
+instead of Up to date, for example **1 of 2 shapes not cut: the 1/4 in end mill does not fit** when
+a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile leaves out whole shapes its
+tool doesn't fit in. The toolpath's reply says the same, and its exported files start with it as a
+WARNING. A narrow neck in a shape that is otherwise cut is not counted.
 
 ## Export
 
