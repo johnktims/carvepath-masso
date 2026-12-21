@@ -9,6 +9,8 @@ Checks:
   inches (`6.35mm`, `1/4"`); an empty result;
 - the Type, Manufacturer, Diameter (sizes, ranges and bounds in either unit) and Pinned filters
   against a count worked out here from the database file;
+- `T99` / `#99` with no tool 99 find and pick nothing, and `T5` picks and copies only the real T5,
+  even with another tool's part number set to T5 and its name reading T99;
 - Copy and Edit Tool: the copy keeps the original's geometry and every material's cutting data, takes
   the next tool number, and the original is unchanged; manufacturer, part number and pin are saved;
 - a Profile cut with the copy (`T<n>`) and with the original exports the same program but for the
@@ -241,6 +243,22 @@ assert f"F{softwood['feed'] / 25.4:.1f}" in code_copy and f"S{softwood['rpm']:.0
 # Reopened: the same bytes.
 run([export("reopened.zip")], "copy.sc")
 assert programs("reopened.zip") == with_copy
+
+# ---- A tool number is only the machine's number: another tool whose part number or name reads T5
+# or T99 is never found, picked or copied by it.
+pick(copy["id"])
+run([step("tool-edit"), step("tool-settings", part_number="T5", name="T99 decoy")], "job.sc", "job.sc")
+found("")
+pick(by_number[9]["id"])
+assert panel("/find/text", "T99") == {"editing": by_number[9]["id"], "shown": 0}, "no tool 99: nothing found or picked"
+assert panel("/find/text", "#99") == {"editing": by_number[9]["id"], "shown": 0}
+assert panel("/find/text", "T5") == {"editing": by_number[5]["id"], "shown": 1}, "only the real T5"
+assert panel("/find/text", "#5")["shown"] == 1
+note = run([step("tool-copy")], "job.sc", "job.sc")[0]["note"]
+assert note == f"copied to 1/4 in ball nose copy (T{next_number + 1})", note
+real_copy = next(t for _, t in tools(library()) if t["name"] == "1/4 in ball nose copy")
+assert real_copy["geometry"] == by_number[5]["geometry"] and real_copy["cutting"] == by_number[5]["cutting"]
+found("")
 
 # ---- The commit this work starts on reads the edited database and exports the same program.
 if args.base_plugin and args.base_exporter:

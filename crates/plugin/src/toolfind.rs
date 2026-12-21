@@ -9,7 +9,8 @@
 //!   (`6`, `1/4`) one of that diameter in the tool's own units;
 //! - the maker's name and part number, when the tool has them.
 //!
-//! `T5` (or `#5`) is the exception: it finds the tool numbered 5 on the machine, not T50 to T59.
+//! `T5` (or `#5`) is the exception: it finds only the tool numbered 5 on the machine, not T50 to
+//! T59, nor a tool whose part number or name reads T5.
 
 use crate::tooldb::parse_amount;
 use carvepath_engine::library::LibTool;
@@ -23,8 +24,9 @@ pub const SIZE_TOL_MM: f64 = 0.0127;
 /// One word of the Find box.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
-    /// `T5` or `#5`: the tool numbered 5 on the machine, or that word whole in its text.
-    Number(u32, String),
+    /// `T5` or `#5`: the tool numbered 5 on the machine, and only that tool (a part number or
+    /// name reading T5 doesn't count).
+    Number(u32),
     /// A size with its unit, in mm, with the words it was typed as: a tool this diameter, or (as
     /// before) one with every one of those words in its text.
     Size(f64, Vec<String>),
@@ -64,8 +66,7 @@ pub fn words(text: &str) -> Vec<Word> {
     while i < toks.len() {
         let t = toks[i];
         if let Some(n) = tool_number(t) {
-            // `#5` as `t5`: the number, not any separate 5 in a tool's text.
-            out.push(Word::Number(n, format!("t{}", &t[1..])));
+            out.push(Word::Number(n));
             i += 1;
             continue;
         }
@@ -81,18 +82,18 @@ pub fn words(text: &str) -> Vec<Word> {
                 i += 3;
                 continue;
             }
-            // 6 mm, 1/4 in
+            // 6 mm, 1/4 in, 1-1/4 in
             if i + 1 < toks.len()
                 && unit_word(toks[i + 1])
-                && parse_amount(t).is_some_and(|(_, u)| u.is_none())
-                && let Some(mm) = sized(&format!("{t}{}", toks[i + 1]))
+                && parse_amount(&mixed_numbers(t)).is_some_and(|(_, u)| u.is_none())
+                && let Some(mm) = sized(&format!("{}{}", mixed_numbers(t), toks[i + 1]))
             {
                 out.push(Word::Size(mm, vec![t.to_string(), toks[i + 1].to_string()]));
                 i += 2;
                 continue;
             }
-            // 6mm, 0.25in
-            if let Some(mm) = sized(t) {
+            // 6mm, 0.25in, 1-1/4in
+            if let Some(mm) = sized(&mixed_numbers(t)) {
                 out.push(Word::Size(mm, vec![t.to_string()]));
                 i += 1;
                 continue;
@@ -175,7 +176,7 @@ fn near_diameter(t: &LibTool, mm: f64) -> bool {
 /// Whether a tool matches one word.
 pub fn word_matches(w: &Word, hay: &Hay, t: &LibTool, machine: &str) -> bool {
     match w {
-        Word::Number(n, raw) => t.number_on(machine) == Some(*n) || hay.tokens.iter().any(|x| x == raw),
+        Word::Number(n) => t.number_on(machine) == Some(*n),
         Word::Size(mm, typed) => near_diameter(t, *mm) || typed.iter().all(|x| hay.text.contains(x.as_str())),
         Word::Text(x) => {
             if hay.text.contains(x.as_str()) {
@@ -359,6 +360,12 @@ mod tests {
         assert!(found("T50", &t50) && !found("T50", &t5));
         let five_flute = LibTool { name: "5 flute spiral".into(), ..tool("x", ToolKind::EndMill, 3.0, 9) };
         assert!(!found("#5", &five_flute), "#5 is the number, not a separate 5 in the name");
+        // A part number or name reading T5 or T99 is not a tool number.
+        let decoy = LibTool { part_number: "T5".into(), name: "T99 bit".into(), ..tool("Decoy", ToolKind::EndMill, 6.35, 2) };
+        for q in ["T5", "#5", "t5", "T99", "#99"] {
+            assert!(!found(q, &decoy), "{q}");
+        }
+        assert!(found("T2", &decoy) && found("#2", &decoy));
     }
 
     #[test]
@@ -387,6 +394,8 @@ mod tests {
         assert!(!found("1/4\"", &six));
         let big = tool("Surfacing", ToolKind::EndMill, 31.75, 4);
         assert!(found("1 1/4 in", &big) && found("1 1/4\"", &big));
+        assert!(found("1-1/4\"", &big) && found("1-1/4in", &big) && found("1-1/4 in", &big), "catalogs' mixed numbers");
+        assert!(!found("1-1/4\"", &quarter));
         assert_eq!(words("1 1/4\" ball"), vec![Word::Size(31.75, vec!["1".into(), "1/4".into(), "in".into()]), Word::Text("ball".into())]);
     }
 
