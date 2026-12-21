@@ -12,6 +12,12 @@ from this repository and released together.
   also after the material changes (a stepdown set on the toolpath still wins). A V-bit, ball nose or drill is refused as the clearing tool, and so is an end mill with the
   V-bit's number. **None**, the default, keeps the diameter field, and existing V-carves export
   the same G-code.
+- Fixed: a Profile, Pocket, Chamfer, V-carve or Inlay clearing or Laser Profile that leaves out
+  whole picked shapes because its tool doesn't fit in them now says how many, for example
+  "1 of 2 shapes not cut: the 1/4 in end mill does not fit": in its reply, in the Toolpaths
+  panel's Status (kept in the design) and as a WARNING at the top of its exported files. Before,
+  those shapes were dropped without a word. The cutting moves are unchanged, and a design whose
+  shapes are all cut exports byte for byte as before.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the

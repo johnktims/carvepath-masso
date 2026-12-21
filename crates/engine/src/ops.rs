@@ -286,6 +286,12 @@ pub struct Operation {
     pub warnings: Vec<String>,
 }
 
+/// The warning for picked shapes a toolpath left out whole because `tool` does not fit in
+/// them: `uncut` of the `of` shapes. None when every shape was cut.
+pub fn uncut_warning(uncut: usize, of: usize, tool: &Tool) -> Option<String> {
+    (uncut > 0).then(|| format!("{uncut} of {of} shape{} not cut: the {} does not fit", if of == 1 { "" } else { "s" }, tool.name()))
+}
+
 impl Operation {
     /// Cut by a laser: written by `laser::laser_gcode`, never with router moves.
     pub fn is_laser(&self) -> bool {
@@ -712,7 +718,10 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     // once at full depth. Tabs are placed on the final outline, and the passes down lift
     // beside them.
     let mut passes = Vec::new();
+    // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         let finals = side_loops(region, p.side, d, p.step);
         let tabs: Vec<P2> = finals.iter().flat_map(|(ring, _)| even_tabs(ring)).collect();
         for (ring, _) in &finals {
@@ -748,8 +757,11 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
                 passes.push(Pass::cut(simplify(&pts, 0.002)));
             }
         }
+        if passes.len() == before {
+            uncut += 1;
+        }
     }
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
     // No brackets: G-code comments can't hold them.
     let shapes = |n: usize| if n == 1 { "1 shape is".to_string() } else { format!("{n} shapes are") };
     if bare > 0 {
@@ -1028,10 +1040,13 @@ pub fn pocket(regions: &[Region], p: &PocketParams) -> Result<Operation, Error> 
     let depths = pass_depths(p.depth, p.tool.pass_depth);
     // Each pocket is cleared to full depth before the next; within one, depth by depth.
     let mut passes: Vec<Pass> = Vec::new();
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         let edge = inset(&region.outer, &region.holes, r + clear, p.step);
         if edge.is_empty() {
-            continue; // the tool does not fit
+            uncut += 1; // the tool does not fit
+            continue;
         }
         // What one depth cuts, in order: loops (innermost first, out to the edge) or raster runs
         // then a lap of the edge to clean the scallops off. Climb: material on the right.
@@ -1066,11 +1081,15 @@ pub fn pocket(regions: &[Region], p: &PocketParams) -> Result<Operation, Error> 
             }
             passes.extend(stay_down(&laps, -p.depth, -p.depth, 0.0, &walls, 1.5 * spacing));
         }
+        if passes.len() == before {
+            uncut += 1;
+        }
     }
     if passes.is_empty() {
         return err("pocket: the tool is too large for every selected area");
     }
-    Ok(Operation { name: "Pocket".into(), tool: p.tool.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 })
+    let warnings = uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
+    Ok(Operation { name: "Pocket".into(), tool: p.tool.clone(), passes, warnings, dwell_s: 0.0 })
 }
 
 /// One piece of a pocket's cut at one depth: an open run or a closed loop.
@@ -1300,7 +1319,9 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
     let depth = chamfer_depth(p);
     let tip_r = tool.tip_diameter / 2.0;
     let mut passes = Vec::new();
+    let mut uncut = 0;
     for region in regions {
+        let before = passes.len();
         for d in pass_depths(depth, tool.pass_depth) {
             // The cone's flank lies on the chamfer face: the tool centre sits
             // (depth - d)·tan(θ/2) + tip radius out from the edge, on the air side.
@@ -1311,8 +1332,12 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
                 passes.push(Pass::cut(simplify(&pts, 0.002)));
             }
         }
+        if passes.len() == before {
+            uncut += 1;
+        }
     }
-    Ok(Operation { name: "Chamfer".into(), tool, passes, warnings: Vec::new(), dwell_s: 0.0 })
+    let warnings = uncut_warning(uncut, regions.len(), &tool).into_iter().collect();
+    Ok(Operation { name: "Chamfer".into(), tool, passes, warnings, dwell_s: 0.0 })
 }
 
 // ------------------------------------------------------------ V-carve ops ----
@@ -1320,6 +1345,9 @@ pub fn chamfer(regions: &[Region], p: &ChamferParams) -> Result<Operation, Error
 /// V-carve toolpath as job operations: the flat clearing (if any), then the V-bit.
 pub fn vcarve_operations(tp: &crate::Toolpath, p: &crate::Params, v_tool: &Tool, clear_tool: Option<&Tool>, name: &str) -> Vec<Operation> {
     let mut ops = Vec::new();
+    // Floors the end mill does not fit in: said on the clearing, else (none cleared at all) on
+    // the V-bit's toolpath.
+    let mut uncleared: Vec<String> = clear_tool.and_then(|ct| uncut_warning(tp.stats.uncleared, tp.stats.regions, ct)).into_iter().collect();
     if let (Some(ct), false) = (clear_tool, tp.clearing.is_empty()) {
         let passes = tp
             .clearing
@@ -1329,13 +1357,13 @@ pub fn vcarve_operations(tp: &crate::Toolpath, p: &crate::Params, v_tool: &Tool,
                 Pass::cut(std::iter::once(start).chain(moves))
             })
             .collect();
-        ops.push(Operation { name: format!("{name} - clearing"), tool: ct.clone(), passes, warnings: Vec::new(), dwell_s: 0.0 });
+        ops.push(Operation { name: format!("{name} - clearing"), tool: ct.clone(), passes, warnings: std::mem::take(&mut uncleared), dwell_s: 0.0 });
     }
     let passes = tp.passes.iter().map(|q| Pass::cut(q.iter().copied())).collect();
     let mut vt = v_tool.clone();
     vt.kind = ToolKind::VBit;
     vt.angle_deg = p.bit_angle_deg;
-    ops.push(Operation { name: name.to_string(), tool: vt, passes, warnings: Vec::new(), dwell_s: 0.0 });
+    ops.push(Operation { name: name.to_string(), tool: vt, passes, warnings: uncleared, dwell_s: 0.0 });
     ops
 }
 
