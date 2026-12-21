@@ -147,6 +147,14 @@ pub struct Params {
     pub ramp_angle_deg: f64,
     /// Spindle speed, rpm (M3 S...).
     pub rpm: f64,
+    /// Deepest the V-bit cuts in one pass, mm: a deeper carve is cut in levels this far apart
+    /// before its final pass. 0 = the full depth in one pass.
+    #[serde(skip_serializing_if = "is_zero_f64")]
+    pub v_pass_depth: f64,
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
 }
 
 impl Default for Params {
@@ -166,6 +174,7 @@ impl Default for Params {
             floor_ridge: 0.1,
             ramp_angle_deg: 3.0,
             rpm: 18000.0,
+            v_pass_depth: 0.0,
         }
     }
 }
@@ -616,6 +625,9 @@ pub fn validate(params: &Params) -> Result<(), Error> {
     }
     if params.flat_tool_diameter < 0.0 || params.stepdown < 0.0 {
         return err("flat_tool_diameter and stepdown must not be negative");
+    }
+    if !(params.v_pass_depth >= 0.0) {
+        return err("the V-bit pass depth must not be negative");
     }
     if !(0.0..=45.0).contains(&params.ramp_angle_deg) {
         return err("ramp_angle_deg must be between 0 (plunge) and 45 degrees");

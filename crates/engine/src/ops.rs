@@ -1377,12 +1377,73 @@ pub fn vcarve_operations(tp: &crate::Toolpath, p: &crate::Params, v_tool: &Tool,
             .collect();
         ops.push(Operation { name: format!("{name} - clearing"), tool: ct.clone(), passes, warnings: std::mem::take(&mut uncleared), dwell_s: 0.0 });
     }
-    let passes = tp.passes.iter().map(|q| Pass::cut(q.iter().copied())).collect();
+    let passes = v_levels(&tp.passes, p.v_pass_depth, p.simplify_tol).into_iter().chain(tp.passes.iter().cloned()).map(Pass::cut).collect();
     let mut vt = v_tool.clone();
     vt.kind = ToolKind::VBit;
     vt.angle_deg = p.bit_angle_deg;
     ops.push(Operation { name: name.to_string(), tool: vt, passes, warnings: uncleared, dwell_s: 0.0 });
     ops
+}
+
+/// The V-bit's earlier passes for a carve deeper than `pass_depth`: every pass lifted to each
+/// level `pass_depth`, 2·`pass_depth`, … above its deepest point, level by level. A level keeps
+/// only the stretches that go deeper than the level above it (the rest that level already cut),
+/// so no move takes more than `pass_depth` of new depth; the final pass (the passes as they are)
+/// takes the rest. Empty with `pass_depth` 0 or a carve no deeper than it.
+pub fn v_levels(passes: &[Vec<[f64; 3]>], pass_depth: f64, tol: f64) -> Vec<Vec<[f64; 3]>> {
+    let mut out = Vec::new();
+    if !(pass_depth > 0.0) {
+        return out;
+    }
+    let deepest = passes.iter().flatten().map(|q| -q[2]).fold(0.0, f64::max);
+    let eps = 1e-6;
+    let mut above = 0.0;
+    let mut level = pass_depth;
+    while level < deepest - eps {
+        for pass in passes {
+            let mut run: Vec<[f64; 3]> = Vec::new();
+            let mut flush = |run: &mut Vec<[f64; 3]>| {
+                if run.len() >= 2 {
+                    out.push(crate::simplify(run, tol));
+                }
+                run.clear();
+            };
+            let lift = |q: [f64; 3]| [q[0], q[1], q[2].max(-level)];
+            // The point where the segment a-b is at depth -z.
+            let at = |a: [f64; 3], b: [f64; 3], z: f64| {
+                let t = (z - a[2]) / (b[2] - a[2]);
+                [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, z]
+            };
+            for (i, &q) in pass.iter().enumerate() {
+                let below = -q[2] > above + eps;
+                if i > 0 {
+                    let a = pass[i - 1];
+                    let was_below = -a[2] > above + eps;
+                    // Where the segment crosses this level, the lifted path turns level; where it
+                    // crosses the level above, the stretch starts or ends. Going down it meets the
+                    // level above first, coming up this level.
+                    let turns = (a[2] < -level) != (q[2] < -level);
+                    if was_below != below && below {
+                        run.push(at(a, q, -above));
+                    }
+                    if turns {
+                        run.push(at(a, q, -level));
+                    }
+                    if was_below != below && !below {
+                        run.push(at(a, q, -above));
+                        flush(&mut run);
+                    }
+                }
+                if below {
+                    run.push(lift(q));
+                }
+            }
+            flush(&mut run);
+        }
+        above = level;
+        level += pass_depth;
+    }
+    out
 }
 
 // ------------------------------------------------------------------ inlay ----

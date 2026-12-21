@@ -126,6 +126,10 @@ def setup(units="mm", library="smoke"):
 def vcarve(units="mm", **over):
     k = I if units == "in" else 1.0
     p = dict(profiles=[dict(type="profile", sketch="Panel", index=0)], name="Panel", tool="T9", max_depth=5 / k, preview=False)
+    if NEW_BUILD:
+        # This build's V-carve cuts in T9's pass depth unless told otherwise; the clearing is
+        # compared with main's single V-bit pass (tools/vcarve_pass_depth_smoke.py checks levels).
+        p["pass_depth"] = 0
     p.update(over)
     return step("carvepath.v-carve", **p)
 
@@ -181,6 +185,7 @@ def off_path(points, segments):
 CLEARING = "Panel clearing"
 
 # ---------------------------------------------------------------- main's bytes ----
+NEW_BUILD = False
 install_dist(args.old_dist)
 ok(run(setup() + [vcarve(flat_tool_diameter=6.35), export("main.zip")], save="main.sc"))
 main = program("main.zip")
@@ -193,6 +198,7 @@ print("main: the 6.35 mm clearing is loaded by hand at an M0, then T9 M6")
 
 # ------------------------------------------------------------------ this build ----
 install_dist(workspace / "dist")
+NEW_BUILD = True
 
 # 5. None with a diameter, and main's saved design, export main's bytes.
 ok(run(setup(library="none") + [vcarve(flat_tool_diameter=6.35), export("none.zip")]))
