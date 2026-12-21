@@ -566,7 +566,10 @@ impl Setup {
 pub fn stored(metadata: &Value) -> Result<Setup, String> {
     let setup = stored_alone(metadata)?;
     setup.check_axis_zero()?;
-    let raw_paths = crate::job::stored(metadata).map(|job| &job["toolpaths"]);
+    let mut raw_paths = crate::job::stored(metadata).map(|job| &job["toolpaths"]);
+    if let Some(inner) = raw_paths.and_then(crate::job::start_depth_tagged) {
+        raw_paths = Some(inner);
+    }
     let relief_in = |list: &Value| list.as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "rotary_relief"));
     if raw_paths.is_some_and(|paths| paths.is_array() && relief_in(paths)) {
         return Err("rotary relief requires its dedicated cylinder-axis tag".into());

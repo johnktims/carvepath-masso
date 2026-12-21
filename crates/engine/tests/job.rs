@@ -19,6 +19,7 @@ fn job_round_trips_through_json_and_computes() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Vcarve { params: p, v_tool: v_tool_for(&p, 1000.0, 300.0, 18000.0), clear_tool: clear_tool_for(&p, 800.0, 200.0, 18000.0) },
     });
     let em = Tool { diameter: 3.0, pass_depth: 2.0, ..Tool::default() };
@@ -31,6 +32,7 @@ fn job_round_trips_through_json_and_computes() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams { tool: em, depth: 4.0, ..ProfileParams::default() }),
     });
     job.upsert(ToolpathDef {
@@ -42,6 +44,7 @@ fn job_round_trips_through_json_and_computes() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Inlay {
             inlay: InlayParams { pocket_depth: 3.0, start_depth: 1.5, male_depth: 3.0, margin: 3.0 },
             params: p,
@@ -93,6 +96,7 @@ fn list_editing() {
             curves: Vec::new(),
             drawn: None,
             form: None,
+            start_depth: 0.0,
             kind: Kind::Drill(DrillParams::default()),
         });
     }
@@ -117,6 +121,7 @@ fn deleting_a_drawing_deletes_its_toolpath() {
             curves: Vec::new(),
             drawn,
             form: None,
+            start_depth: 0.0,
             kind: Kind::Drill(DrillParams::default()),
         });
     }
@@ -140,6 +145,7 @@ fn to_machine_needs_an_xy_plane() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Chamfer(ChamferParams::default()),
     };
     let mut ops = compute(&def, &sketch).unwrap();
@@ -164,6 +170,7 @@ fn an_inlay_cutting_both_parts_puts_the_plug_beside_the_pocket() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Inlay {
             inlay: inlay.clone(),
             params: p,
@@ -279,6 +286,7 @@ fn inlay_plug_needs_a_clearing_tool_and_then_clears_its_background() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Inlay {
             inlay: inlay.clone(),
             params,
@@ -343,6 +351,7 @@ fn picked_profiles_pocket_only_those() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Pocket(PocketParams { tool: em.clone(), depth: 1.0, ..PocketParams::default() }),
     };
     let all: usize = compute(&def(Vec::new()), &sketch).unwrap().iter().map(|o| o.passes.len()).sum();
@@ -391,6 +400,7 @@ fn an_outside_profile_of_a_picked_square_runs_outside_it() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams { tool: em, depth: 6.0, side: Side::Outside, ..ProfileParams::default() }),
     };
     let ops = compute(&def, &sketch).unwrap();
@@ -436,6 +446,7 @@ fn each_toolpath_keeps_its_time_until_it_goes() {
         curves: Vec::new(),
         drawn: Some(true),
         form: None,
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams { tool: em.clone(), depth: 4.0, ..ProfileParams::default() }),
     };
     let ops = compute(&def("A"), &ob()).unwrap();
@@ -493,6 +504,7 @@ fn a_toolpath_is_out_of_date_when_its_sketch_body_or_setup_changes() {
         curves: Vec::new(),
         drawn: Some(true),
         form: None,
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams::default()),
     };
     let st = Setup::default();
@@ -580,6 +592,7 @@ fn rotary_metadata_requires_a_rotary_reader_and_setup() {
         curves: vec![],
         drawn: Some(false),
         form: Some(json!({"entry":"profile"})),
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams::default()),
     });
     job.seconds.insert("Ring".into(), 12.0);
@@ -628,6 +641,7 @@ fn a_cylinder_along_y_has_its_own_tag_that_x_only_and_planar_readers_refuse() {
         curves: vec![],
         drawn: Some(false),
         form: None,
+        start_depth: 0.0,
         kind: Kind::Profile(ProfileParams::default()),
     });
     let sy = Setup { machine: Some(y), ..Default::default() };
@@ -694,6 +708,7 @@ fn a_y_list_whose_setup_an_older_build_dropped_is_recoverable_only_as_y() {
             curves: vec![],
             drawn: Some(false),
             form: None,
+            start_depth: 0.0,
             kind: Kind::Profile(ProfileParams::default()),
         });
     }
@@ -778,6 +793,7 @@ fn an_x_list_whose_diameter_an_older_build_dropped_is_recoverable_only_as_x() {
             curves: vec![],
             drawn: Some(false),
             form: None,
+            start_depth: 0.0,
             kind: Kind::Profile(ProfileParams::default()),
         });
     }
@@ -874,6 +890,7 @@ fn inlay_def(name: &str, inlay: InlayParams, params: Params, v_tool: Tool, clear
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Inlay { inlay, params, v_tool, clear_tool: clear, part },
     }
 }
@@ -1090,6 +1107,7 @@ fn a_vcarve_takes_a_library_clearing_tool_and_refuses_others() {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind,
     };
     let ops = compute(&def, &sketch).unwrap();
@@ -1144,6 +1162,7 @@ fn a_saved_vcarve_clears_in_the_pass_depth_of_the_material_it_is_exported_for() 
             curves: Vec::new(),
             drawn: None,
             form: None,
+            start_depth: 0.0,
             kind,
         }
     };
@@ -1183,6 +1202,7 @@ fn panel_vcarve(v: Tool, clear: &Tool, stepdown: f64) -> ToolpathDef {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind,
     }
 }
@@ -1429,6 +1449,7 @@ fn sign_pocket(profiles: Vec<usize>) -> ToolpathDef {
         curves: Vec::new(),
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind: Kind::Pocket(PocketParams { tool: em, depth: 1.0, ..PocketParams::default() }),
     }
 }

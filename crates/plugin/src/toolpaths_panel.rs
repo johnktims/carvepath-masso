@@ -92,7 +92,7 @@ pub fn refresh() -> Result<(), PluginError> {
             Some(n) => format!("T{n} - {}", tool.name()),
             None => tool.name(),
         };
-        let depth = t.kind.depth().map(|mm| crate::form::length_text(mm, u)).unwrap_or_default();
+        let depth = t.deepest().map(|mm| crate::form::length_text(mm, u)).unwrap_or_default();
         data.push(d(row("id"), UiValue::Text(format!("{}#{rev}", t.name))));
         data.push(d(row("name"), UiValue::Text(format!("{mark}{}. {}", i + 1, t.name))));
         data.push(d(row("type"), UiValue::Text(t.kind.label().into())));

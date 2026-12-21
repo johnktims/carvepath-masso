@@ -676,6 +676,12 @@ fn export_files(st: &Stored, options: &Value) -> Result<Vec<(String, String)>, P
     // Check the entire wrapped design before rebuilding, including toolpaths excluded by the
     // filter. Profiles and Pockets may coexist; Quick Engrave is allowed only by itself.
     if wrapped {
+        if let Some(t) = st.job.toolpaths.iter().find(|t| t.start_depth != 0.0) {
+            return Err(bad(
+                "toolpaths",
+                format!("{}: a wrapped (rotary) job can't start a toolpath below the surface; set its start depth to 0", t.name),
+            ));
+        }
         if let Some(t) = st.job.toolpaths.iter().find(|t| matches!(t.kind, Kind::QuickEngrave(_))) {
             if st.job.toolpaths.len() != 1 {
                 return Err(bad(
@@ -888,6 +894,7 @@ mod tests {
             follow: None,
             picked_from: None,
             curves: vec![],
+            start_depth: 0.0,
             kind,
         };
         let export = |defs: Vec<ToolpathDef>, options: Value| {
@@ -916,6 +923,12 @@ mod tests {
             let mixed = vec![def("Profile", Kind::Profile(Default::default())), def("Engrave", Kind::QuickEngrave(Default::default()))];
             assert!(export(mixed, json!({"toolpaths": selected})).contains("Engrave cannot be mixed"));
         }
+        // A start depth below the surface is refused around a cylinder, even when not chosen.
+        for selected in ["", "Profile"] {
+            let low = ToolpathDef { start_depth: 5.0, ..def("Low", Kind::Pocket(Default::default())) };
+            let both = vec![def("Profile", Kind::Profile(Default::default())), low];
+            assert!(export(both, json!({"toolpaths": selected})).contains("Low: a wrapped (rotary) job can't start a toolpath below the surface"));
+        }
     }
 
     #[test]
@@ -930,6 +943,7 @@ mod tests {
             curves: vec![],
             drawn: None,
             form: None,
+            start_depth: 0.0,
             kind: Kind::QuickEngrave(Default::default()),
         };
         let sketch = carvepath_engine::parse_sketch(
@@ -1237,6 +1251,7 @@ mod tests {
             follow: None,
             picked_from: None,
             curves: vec![],
+            start_depth: 0.0,
             kind: Kind::Inlay {
                 inlay: InlayParams::default(),
                 params: Default::default(),
@@ -1272,6 +1287,7 @@ mod tests {
             form: None,
             profiles: vec![0],
             curves: vec![],
+            start_depth: 0.0,
             kind: Kind::Vcarve {
                 params: Default::default(),
                 v_tool: Tool { kind: ToolKind::VBit, number: bit, ..Tool::default() },
@@ -1310,6 +1326,7 @@ mod tests {
             form: None,
             profiles: vec![0],
             curves: vec![],
+            start_depth: 0.0,
             kind,
         };
         let setup = |machine: &str| Setup {
@@ -1341,6 +1358,7 @@ mod tests {
             follow: None,
             picked_from: None,
             curves: vec![],
+            start_depth: 0.0,
             kind: Kind::Inlay {
                 inlay: InlayParams { pocket_depth, start_depth, male_depth: 1.0, margin: 8.0 },
                 params: Default::default(),
@@ -1369,6 +1387,7 @@ mod tests {
             form: None,
             profiles: vec![0],
             curves: vec![],
+            start_depth: 0.0,
             kind,
         };
         let pair = |part| Kind::Inlay {

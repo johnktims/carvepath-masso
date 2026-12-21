@@ -51,6 +51,7 @@ fn def(kind: Kind) -> ToolpathDef {
         curves: vec![],
         drawn: None,
         form: None,
+        start_depth: 0.0,
         kind,
     }
 }
