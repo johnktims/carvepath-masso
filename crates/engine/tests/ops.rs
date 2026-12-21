@@ -1108,3 +1108,126 @@ fn a_drawing_that_cannot_fit_is_cut_short_and_says_so() {
     assert!(!d.complete && !d.ticks);
     assert_eq!(d.points.len(), 50);
 }
+
+// ------------------------------------------------------ holes before outline ----
+
+fn circle_at(c: [f64; 2], r: f64) -> Vec<[f64; 2]> {
+    (0..240).map(|i| i as f64 / 240.0 * std::f64::consts::TAU).map(|a| [c[0] + r * a.cos(), c[1] + r * a.sin()]).collect()
+}
+/// A Ø60 washer with a Ø20 hole, centred at `c`.
+fn washer(c: [f64; 2]) -> Region {
+    Region { outer: circle_at(c, 30.0), holes: vec![circle_at(c, 10.0)] }
+}
+fn inside_xy(p: [f64; 2], l: &[[f64; 2]]) -> bool {
+    let n = l.len();
+    let mut inside = false;
+    for i in 0..n {
+        let (a, b) = (l[i], l[(i + 1) % n]);
+        if (a[1] > p[1]) != (b[1] > p[1]) && p[0] < a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+/// Each pass's nesting depth among the op's passes: how many other loops are round it. The
+/// passes down and the final pass of one loop (areas within half again of each other) count once.
+fn pass_nesting(op: &Operation) -> Vec<usize> {
+    let xy: Vec<Vec<[f64; 2]>> = op.passes.iter().map(|p| p.moves.iter().map(|m| [m.to[0], m.to[1]]).collect()).collect();
+    let area: Vec<f64> = xy.iter().map(|l| signed_area_xy(l).abs()).collect();
+    (0..xy.len())
+        .map(|i| {
+            let mut round: Vec<f64> =
+                (0..xy.len()).filter(|&j| area[j] > 1.5 * area[i] && inside_xy(xy[i][xy[i].len() / 2], &xy[j])).map(|j| area[j]).collect();
+            round.sort_by(f64::total_cmp);
+            round.iter().enumerate().filter(|&(k, a)| k == 0 || *a > 1.5 * round[k - 1]).count()
+        })
+        .collect()
+}
+/// The same moves, to within float noise from offsetting the loops together or one by one.
+fn same_moves(a: &[Pass], b: &[Pass]) {
+    assert_eq!(a.len(), b.len());
+    for (p, q) in a.iter().zip(b) {
+        assert_eq!(p.moves.len(), q.moves.len());
+        for (m, n) in p.moves.iter().zip(&q.moves) {
+            assert!(m.rapid == n.rapid && (0..3).all(|k| (m.to[k] - n.to[k]).abs() < 1e-6), "{:?} vs {:?}", m.to, n.to);
+        }
+    }
+}
+fn signed_area_xy(l: &[[f64; 2]]) -> f64 {
+    let n = l.len();
+    (0..n).map(|i| l[i][0] * l[(i + 1) % n][1] - l[(i + 1) % n][0] * l[i][1]).sum::<f64>() / 2.0
+}
+fn moves_of(passes: &[Pass]) -> Vec<Vec<([f64; 3], bool)>> {
+    passes.iter().map(|p| p.moves.iter().map(|m| (m.to, m.rapid)).collect()).collect()
+}
+fn washer_params() -> ProfileParams {
+    let t2 = Tool { kind: ToolKind::EndMill, diameter: 6.35, pass_depth: 3.175, ..Tool::default() };
+    ProfileParams { tool: t2, depth: 18.5, side: Side::Outside, ..ProfileParams::default() }
+}
+
+#[test]
+fn a_profile_cuts_a_washers_hole_before_its_outline() {
+    let op = profile(&[washer([60.0, 60.0])], &washer_params()).unwrap();
+    let nest = pass_nesting(&op);
+    assert_eq!(op.passes.len(), 12, "{nest:?}");
+    assert_eq!(nest, [vec![1; 6], vec![0; 6]].concat(), "the Ø20 hole's six passes, then the Ø60 outline's");
+    // The hole's passes run round the middle 6.82 mm out, the outline's 33.18 mm out.
+    let radius = |p: &Pass| p.moves.iter().map(|m| ((m.to[0] - 60.0).powi(2) + (m.to[1] - 60.0).powi(2)).sqrt()).fold(0.0, f64::max);
+    assert!((radius(&op.passes[0]) - 6.825).abs() < 0.01 && (radius(&op.passes[11]) - 33.175).abs() < 0.01);
+    // The same moves as each loop cut on its own: only the order changed.
+    let hole =
+        profile(&[Region { outer: circle_at([60.0, 60.0], 10.0), holes: vec![] }], &ProfileParams { side: Side::Inside, ..washer_params() }).unwrap();
+    let rim = profile(&[Region { outer: circle_at([60.0, 60.0], 30.0), holes: vec![] }], &washer_params()).unwrap();
+    same_moves(&op.passes[..6], &hole.passes);
+    same_moves(&op.passes[6..], &rim.passes);
+}
+
+#[test]
+fn a_profile_cuts_every_hole_of_a_plate_and_of_letters_before_their_outlines() {
+    let holes = [[20.0, 20.0], [80.0, 20.0], [20.0, 60.0], [80.0, 60.0]].map(|c| circle_at(c, 5.0)).to_vec();
+    let plate = Region { outer: rect(0.0, 0.0, 100.0, 80.0), holes };
+    let op = profile(&[plate], &washer_params()).unwrap();
+    assert_eq!(pass_nesting(&op), [vec![1; 24], vec![0; 6]].concat());
+    // O and B: each letter's counters, then its outline, O before B as before.
+    let letters = ob();
+    assert!(letters.iter().all(|r| !r.holes.is_empty()));
+    let p = ProfileParams { tool: end_mill(1.0), depth: 2.0, ramp_angle_deg: 0.0, ..ProfileParams::default() };
+    let all = profile(&letters, &p).unwrap();
+    let each: Vec<Operation> = letters.iter().map(|r| profile(std::slice::from_ref(r), &p).unwrap()).collect();
+    assert_eq!(moves_of(&all.passes), moves_of(&each.iter().flat_map(|o| o.passes.clone()).collect::<Vec<_>>()));
+    for o in &each {
+        let nest = pass_nesting(o);
+        assert!(nest[0] > 0 && nest.windows(2).all(|w| w[0] >= w[1]), "{nest:?}");
+        assert_eq!(*nest.last().unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_profile_of_two_washers_finishes_the_first_before_starting_the_second() {
+    let (a, b) = (washer([60.0, 60.0]), washer([160.0, 60.0]));
+    let op = profile(&[a.clone(), b.clone()], &washer_params()).unwrap();
+    let first = profile(&[a], &washer_params()).unwrap();
+    let second = profile(&[b], &washer_params()).unwrap();
+    assert_eq!(moves_of(&op.passes), moves_of(&[first.passes.clone(), second.passes.clone()].concat()));
+    assert_eq!(pass_nesting(&first), [vec![1; 6], vec![0; 6]].concat());
+}
+
+#[test]
+fn a_profile_with_tabs_and_a_final_pass_cuts_the_hole_and_its_final_pass_first() {
+    let p = ProfileParams { tabs: 3, tab_shape: TabShape::Ramped, final_pass: 0.5, ..washer_params() };
+    let op = profile(&[washer([60.0, 60.0])], &p).unwrap();
+    // Per loop: six passes down, then the final pass.
+    assert_eq!(op.passes.len(), 14);
+    assert_eq!(pass_nesting(&op), [vec![1; 7], vec![0; 7]].concat());
+    // The hole keeps its tabs: its deepest passes and its final pass lift to the tab top.
+    let tab_top = -(p.depth - p.tab_thickness);
+    for k in [5, 6, 12, 13] {
+        assert!(op.passes[k].moves.iter().any(|m| (m.to[2] - tab_top).abs() < 1e-9), "pass {k} has no tab");
+    }
+    for side in [Side::Inside, Side::On] {
+        let fp = if side == Side::On { 0.0 } else { 0.5 };
+        let op = profile(&[washer([60.0, 60.0])], &ProfileParams { side, final_pass: fp, ..p.clone() }).unwrap();
+        let nest = pass_nesting(&op);
+        assert!(nest[0] == 1 && nest.windows(2).all(|w| w[0] >= w[1]), "{side:?}: {nest:?}");
+    }
+}

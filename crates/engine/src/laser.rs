@@ -71,7 +71,7 @@ pub fn laser_tool() -> Tool {
 }
 
 /// How deep a loop sits: the number of other loops around it.
-fn depth_of(l: &[P2], loops: &[Vec<P2>]) -> usize {
+pub(crate) fn depth_of(l: &[P2], loops: &[Vec<P2>]) -> usize {
     let Some(&p) = l.first() else { return 0 };
     loops.iter().filter(|o| !std::ptr::eq(o.as_slice(), l) && o.len() > 2 && point_in_loop(p, o)).count()
 }

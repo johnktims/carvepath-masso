@@ -6,6 +6,14 @@ from this repository and released together.
 
 ## Unreleased
 
+- Changed: a router **Profile** of a shape with holes (a ring, a letter with counters, a plate with
+  holes) cuts each hole to full depth before the shape's outline, so the part is still held by the
+  sheet while its holes are cut. Before, the outline came first and the part could come loose
+  first. Each shape is still finished before the next, in the same order, and each loop's passes
+  (tabs, ramps, final pass) are the same moves as before, reordered. This is a deliberate change
+  in output: a design saved by an earlier build exports in the new order. Shapes without holes,
+  and every other toolpath, export byte for byte as before. Wrapped Profiles follow the same
+  order.
 - Added: 3D Roughing and 3D Finishing take a **Side**. Side 2, on a double-sided job, machines a
   body's underside (its carved face turned down in the design), read from below and worked out on
   the material as it lies turned over. Export writes it only in the side 2 files, mirrored for the
