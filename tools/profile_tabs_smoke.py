@@ -7,7 +7,7 @@ drawn again, single tabs added, moved and deleted, save, reopen and redraw, and 
 under its tabs.
 
 Build with `tools/package.sh`. With --baseline-dist (dist/ of exact main) it also checks that a
-design with automatic tabs exports byte for byte as main's, and that main's exporter refuses a
+design with automatic tabs and no final pass exports byte for byte as main's, and that main's exporter refuses a
 design with placed tabs instead of cutting it without them.
 """
 import argparse
@@ -110,10 +110,15 @@ def cut_by(code):
     return out
 
 
-def drawn(sketch):
+def drawn(sketch, arrows=True):
     out = []
-    for w in sketch["wires"]:
+    wires = sketch["wires"]
+    back = {(tuple(w["end"]), tuple(w["start"])) for w in wires}
+    for w in wires:
         assert w.get("arc") is None
+        # An arrow along the path is drawn there and back, across the cut.
+        if not arrows and (tuple(w["start"]), tuple(w["end"])) in back:
+            continue
         out += split(w["start"], w["end"])
     return out
 
@@ -362,11 +367,40 @@ with tempfile.TemporaryDirectory() as folder:
     assert abs(sum(1 for p in a if p[2] == -DEPTH + THICK) - sum(1 for p in b if p[2] == -DEPTH + THICK)) < 40
     print("automatic tabs turned into eight placed ones")
 
+    # ---- Automatic tabs are held up on the way down as on the final pass, wherever they fall: the
+    # one tab of the first cut is in the corner across from where the cut starts, unless it is moved.
+    for (w, h, side, n, avoid), way, shape, final in itertools.product(
+            ((40, 30, "inside", 1, False), (40, 30, "inside", 2, True), (60, 40, "outside", 3, True)),
+            ("climb", "conventional"), ("flat", "ramped"), (0, 0.5)):
+        out = new.run(setup(new) + sketch(new, "Parts", rect(new, [20, 20], [20 + w, 20 + h]))
+                      + [profile(new, count=1, side=side, tabs=n, tab_avoid_corners=avoid, final_pass=final, tab_shape=shape, direction=way),
+                         new.step("sketch.inspect", sketch="Cut toolpath"), new.export("automatic")])
+        for what, cut in (("program", cut_by(new.program("automatic"))), ("drawing", drawn(out[-2], arrows=False))):
+            for off in sorted({0, final}):
+                d = TOOL / 2 + off
+                if side == "inside":
+                    corners = [(20 + d, 20 + d), (20 + w - d, 20 + d), (20 + w - d, 20 + h - d), (20 + d, 20 + h - d)]
+                    loop = [q for a, b in zip(corners, corners[1:] + corners[:1]) for q in split(a, b)[:-1]]
+                else:
+                    edges = (((20, 20 - d), (20 + w, 20 - d)), ((20 + w + d, 20), (20 + w + d, 20 + h)),
+                             ((20 + w, 20 + h + d), (20, 20 + h + d)), ((20 - d, 20 + h), (20 - d, 20)))
+                    turn = lambda i: [(20 + w * (i in (0, 1)) + d * math.cos(t), 20 + h * (i in (1, 2)) + d * math.sin(t))
+                                      for t in (math.pi / 2 * (i - 1 + k / 60) for k in range(60))]
+                    loop = [q for i, (a, b) in enumerate(edges) for q in split(a, b)[:-1] + turn(i)]
+                up = [floor(cut, q) > THICK - DEPTH - 0.01 for q in loop]
+                runs = [i for i in range(len(up)) if up[i] and not up[i - 1]]
+                level = sum(math.dist(a, b) for i, (a, b) in enumerate(zip(loop, loop[1:] + loop[:1])) if up[i])
+                # floor() looks 0.12 mm either way, which takes that off both ends.
+                assert len(runs) == n and level > n * (LENGTH + TOOL - 0.4), \
+                    f"{w}x{h} {side} {way} {shape}, final pass {final}, {what}, {off} mm off the last loop: {len(runs)} of {n} tabs, {level:.1f} mm held"
+    print("automatic tabs are whole on the way down and on the final pass, in drawing and program")
+
     if args.baseline_dist:
         old = Host(args.baseline_dist, folder / "old")
-        for shape, how in itertools.product(("flat", "ramped"), (dict(tabs=3), dict(tab_placement="spacing", tab_spacing=40), dict(tabs=0))):
+        for shape, how in itertools.product(("flat", "ramped"), (
+                dict(tabs=3), dict(tab_placement="spacing", tab_spacing=40), dict(tabs=0), dict(tabs=0, final_pass=0.5))):
             design = folder / f"main{next(count)}.sc"
-            old.run(setup(old) + two(old) + [profile(old, tab_shape=shape, final_pass=0.5, **how), old.export("main")], save=design)
+            old.run(setup(old) + two(old) + [profile(old, tab_shape=shape, **how), old.export("main")], save=design)
             new.run([new.export("upgraded")], src=design)
             assert new.program("upgraded") == old.program("main"), (shape, how)
             new.run([new.step("carvepath.toolpath-redraw-changed"), new.export("upgraded")], src=design, save=folder / "back.sc")
