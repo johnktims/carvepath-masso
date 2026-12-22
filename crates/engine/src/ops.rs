@@ -804,6 +804,8 @@ fn check_tabs(regions: &[Region], p: &ProfileParams, cuts: &[ShapeCut]) -> (Vec<
         span: plan.span,
         tool_diameter: p.tool.diameter,
         last,
+        within: 6.0 * last + p.step,
+        sheet_outside: p.side != Side::Inside,
     };
     crate::placed_tabs::spots(regions, &p.placed_tabs, &cut)
 }

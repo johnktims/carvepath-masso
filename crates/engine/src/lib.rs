@@ -32,6 +32,7 @@ pub mod relief;
 pub mod setup;
 pub mod sides;
 pub mod store;
+mod tab_hold;
 pub mod wrap_preview;
 
 pub type P2 = [f64; 2];

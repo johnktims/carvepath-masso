@@ -3,6 +3,13 @@
 use carvepath_engine::P2;
 use carvepath_engine::ops::Operation;
 
+/// A 60 x 40 part with a slot `w` wide in its top edge, 30 deep and `off` its middle.
+#[allow(dead_code)]
+pub fn slotted(w: f64, off: f64) -> Vec<P2> {
+    let (a, b) = (30.0 + off - w / 2.0, 30.0 + off + w / 2.0);
+    vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [b, 40.0], [b, 10.0], [a, 10.0], [a, 40.0], [0.0, 40.0]]
+}
+
 /// The narrowest material that joins the middle of a shape to the sheet around it below the tabs'
 /// tops, measured on the toolpath: 0 when it is cut free. `inside` and `outside` are points on
 /// either side of the cut. Good to about 0.3 mm.
@@ -17,8 +24,8 @@ pub fn bridge(op: &Operation, top: f64, inside: P2, outside: P2) -> f64 {
         }
     }
     let r = op.tool.diameter / 2.0;
-    let lo = deep.iter().fold([f64::MAX; 2], |m, s| [m[0].min(s.0[0]), m[1].min(s.0[1])]).map(|v| v - 10.0);
-    let hi = deep.iter().fold([f64::MIN; 2], |m, s| [m[0].max(s.0[0]), m[1].max(s.0[1])]).map(|v| v + 10.0);
+    let lo = deep.iter().fold([f64::MAX; 2], |m, s| [m[0].min(s.0[0]).min(s.1[0]), m[1].min(s.0[1]).min(s.1[1])]).map(|v| v - 10.0);
+    let hi = deep.iter().fold([f64::MIN; 2], |m, s| [m[0].max(s.0[0]).max(s.1[0]), m[1].max(s.0[1]).max(s.1[1])]).map(|v| v + 10.0);
     let n = [((hi[0] - lo[0]) / H) as usize + 1, ((hi[1] - lo[1]) / H) as usize + 1];
     // How far each place is from the cut, in micrometres.
     let mut known: Vec<Option<i64>> = vec![None; n[0] * n[1]];

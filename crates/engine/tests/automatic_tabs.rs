@@ -4,7 +4,7 @@ use carvepath_engine::ops::*;
 use carvepath_engine::{P2, Region};
 
 mod common;
-use common::bridge;
+use common::{bridge, slotted};
 
 const TOP: f64 = -7.0;
 
@@ -310,6 +310,40 @@ fn an_automatic_tab_the_cut_comes_back_through_is_warned_of() {
         // Clear of each other.
         assert!(said(&beside(20.0), &p).is_empty());
     }
+}
+
+#[test]
+fn an_automatic_tab_on_a_thin_strip_in_a_slot_is_warned_of() {
+    // The one tab, half way round the cut, comes in the slot or not by where the slot and the
+    // outline's first point are.
+    let (mut named, mut quiet, mut wrong) = ([0, 0], [0, 0], Vec::new());
+    for w in [13.0, 14.0, 15.0, 17.0, 20.0] {
+        for off in [-12.0, -9.0, -6.0, 0.0, 6.0, 9.0, 12.0] {
+            for first in 0..8 {
+                let mut outline = slotted(w, off);
+                outline.rotate_left(first);
+                let r = [part(outline)];
+                for final_pass in [0.0, 0.5] {
+                    let p = ProfileParams { tabs: 1, final_pass, ..params() };
+                    let at = automatic_tabs(&r, &p)[0];
+                    // Well inside the slot, where nothing but the strip can be thin.
+                    if !((at[0] - 30.0 - off).abs() < w / 2.0 + 0.1 && (16.0..32.0).contains(&at[1])) {
+                        continue;
+                    }
+                    let op = profile(&r, &p).unwrap();
+                    let wide = bridge(&op, TOP, [30.0, 5.0], [-12.0, -12.0]);
+                    let told = op.warnings.iter().any(|w| w.contains("holds on only through material thinner than half its length"));
+                    let count = if told { &mut named } else { &mut quiet };
+                    count[usize::from(final_pass > 0.0)] += 1;
+                    if if told { wide > 3.35 } else { wide < 2.65 } {
+                        wrong.push(format!("{w} wide, {off} off, {final_pass} final, at {at:.1?}: held by {wide:.2}, {:?}", op.warnings));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(named.iter().chain(&quiet).all(|&n| n > 0), "{named:?} {quiet:?}");
 }
 
 #[test]

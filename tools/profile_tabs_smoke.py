@@ -230,28 +230,68 @@ with tempfile.TemporaryDirectory() as folder:
     print("one contour crossed four times: four tabs; along an edge, over a shape not cut, past everything: none")
 
     # ---- A notch hardly wider than the cutter: its other side is cut through a tab that has none
-    # across from it, which is said; a line straight across gives both sides one and they hold.
+    # across from it, which is said. A line straight across gives both sides one: whole, but with none of
+    # the sheet left between them they join the part to itself, which is said too.
     notch = [[20, 20], [100, 20], [100, 80], [68, 80], [68, 35], [60, 35], [60, 80], [20, 80]]
     design = folder / "notch.sc"
     new.run(setup(new) + sketch(new, "Parts", new.step("sketch.line", closed=True, points=notch)) + [profile(new, count=1)], save=design)
-    for b, bad in (([64, 60], [False, True]), ([110, 60], [False] * 4)):
+    for b, bad in (([64, 60], [False, True]), ([110, 60], [False, True, True, False])):
         steps = line(new, [10, 60], b)
         preview = new.run(steps + [new.step("carvepath.profile-tabs", preview=True, line=picks()), new.step("inspect.measure")], src=design)
         boxes = sorted((x["bbox"]["min"][0], x["bbox"]["max"][0], x["bbox"]["max"][2] - x["bbox"]["min"][2]) for x in preview[-1]["bodies"])
-        if any(bad):
+        level = len(bad) == 4
+        if not level:
             assert len(boxes) == 2 and abs(boxes[1][2] - 4 * THICK) < 1e-6, boxes
         else:
-            # The notch's two blocks overlap and show as one, wall to wall.
-            assert len(boxes) == 3 and math.dist(boxes[1], (60, 68, THICK)) < 1e-6, boxes
+            # The notch's two are so near that they show one cross.
+            assert len(boxes) == 3 and abs(boxes[1][2] - 4 * THICK) < 1e-6, boxes
         out = new.run(steps + [tabs(new, line=picks()), new.export("notch")], src=design)
         warned = [bool(t["warning"]) for t in out[-2]["tabs"]]
         assert warned == bad, out[-2]
         # The material itself: how low the cutter's flat end comes over the tab beside the wall at X60.
         program = cut_by(new.program("notch"))
         low = min(z for x, y, z in program if math.hypot(x - 64, y - 60) < TOOL / 2 - 0.05)
-        assert (low == -DEPTH) == any(bad), low
-        assert ("cut into where the cut runs past it again" in new.program("notch")) == any(bad)
-    print("a tab the other side of a notch cuts through is crossed out and warned of; level ones hold")
+        assert (low == -DEPTH) != level, low
+        assert ("cut into where the cut runs past it again" in new.program("notch")) != level
+        assert ("hold on only through material thinner than half their length" in new.program("notch")) == level
+    print("a tab the other side of a notch cuts through is crossed out and warned of; so are level ones, which only join its sides")
+
+    # ---- In a slot the cuts down both sides leave a strip, which a tab holds no better than.
+    for width, final in itertools.product((13, 14, 20), (0, 0.5)):
+        a, b = 50 - width / 2, 50 + width / 2
+        slot = [[20, 20], [80, 20], [80, 60], [b, 60], [b, 30], [a, 30], [a, 60], [20, 60]]
+        design, bad = folder / "slot.sc", width < 20
+        new.run(setup(new) + sketch(new, "Parts", new.step("sketch.line", closed=True, points=slot))
+                + [profile(new, count=1, final_pass=final)] + line(new, [a - 5, 45], [50, 45]), save=design)
+        out = new.run([tabs(new, line=picks()), new.export("slot")], src=design)
+        assert [t["at"] for t in out[0]["tabs"]] == [[a, 45]], out[0]
+        program = new.program("slot")
+        assert bool(out[0]["tabs"][0]["warning"]) == ("holds on only through material thinner than half its length" in program) == bad, (width, final, out[0])
+        # The strip in the G-code, above the tab: between the cuts either side of it, less the cutter.
+        deep = [x for x, y, z in cut_by(program) if z < THICK - DEPTH - 0.01 and 53 < y < 58 and a < x < b]
+        strip = min(x for x in deep if x > 50) - max(x for x in deep if x < 50) - TOOL
+        assert abs(max(strip, 0) - max(width - 2 * (TOOL + final), 0)) < 0.05, (width, final, strip)
+        print(f"  a {width} mm slot, final pass {final}: a strip {max(strip, 0):.2f} mm wide{', warned' if bad else ''}")
+    print("a tab on a thin strip in a slot is warned of; one on a wide strip is not")
+
+    # ---- A frame round a large opening with a 14 mm gap in one side: tabs in the opening hold on to
+    # the sheet by the strip in the gap only. Neither the time nor the memory goes by the open area.
+    for size in (200, 600, 1200):
+        o, m = size + 40, size / 2 + 20
+        frame = [[0, 0], [o, 0], [o, o], [m + 7, o], [m + 7, o - 20], [o - 20, o - 20], [o - 20, 20], [20, 20], [20, o - 20], [m - 7, o - 20], [m - 7, o], [0, o]]
+        out = new.run([*setup(new)[:1], new.step("carvepath.job-setup", units="mm", width=str(o + 20), height=str(o + 20), thickness="18", z_zero="surface", xy_datum="lower_left"),
+                       setup(new)[2]] + sketch(new, "Parts", new.step("sketch.line", closed=True, points=[[x + 10, y + 10] for x, y in frame]))
+                      + [profile(new, count=1, tabs=8), new.export("frame")])
+        assert "on only through material thinner than half their length" in new.program("frame"), (size, out[-2])
+    print("tabs inside a large opening with a narrow way out are warned of")
+
+    # ---- Two parts tabbed only to each other come loose as a pair; one more tab holds both.
+    for more, bad in (([], True), ([[20, 45]], False)):
+        out = new.run(setup(new) + sketch(new, "Parts", rect(new, [20, 20], [80, 80]), rect(new, [90, 20], [150, 80])) + [profile(new)]
+                      + line(new, [70, 50], [100, 50]) + [tabs(new, line=picks())]
+                      + [tabs(new, action="add", x=x, y=y) for x, y in more] + [new.export("pair")])
+        assert ("hold on only through" in new.program("pair")) == bad, (more, out[-2])
+    print("two parts tabbed only to each other are warned of; not once either is held to the sheet")
 
     # ---- A tab over the point where the cut starts and ends is held up on both sides of it, on the
     # way down and in the final pass.
@@ -432,7 +472,7 @@ with tempfile.TemporaryDirectory() as folder:
         if old:
             old.run(steps(old))
             moves = lambda host: [x for x in host.program("weak").splitlines() if not x.startswith("(")]
-            assert moves(old) == moves(new) and not said.search(old.program("weak")), what
+            assert moves(old) == moves(new), what
     print("automatic tabs in an inside corner are warned of; ones clear of it hold and are not")
 
     if old:
