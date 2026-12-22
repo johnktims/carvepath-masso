@@ -74,7 +74,8 @@ def main():
                 d = v.get("description", "")
                 if u == "feed":
                     d = d.replace("mm/min", "per minute")
-                else:
+                elif "x-solidcraft-unit-from" not in v:
+                    # Converted fields keep their text: an "mm" left in one is a limit in mm.
                     d = re.sub(r",? mm\b", "", d)
                     v["x-solidcraft-unit-from"] = "units"
                 v["description"] = d

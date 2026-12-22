@@ -2134,7 +2134,7 @@
             "stock_allowance": {
               "type": "number",
               "title": "Declared radial stock above target",
-              "description": "For a rotary radius grid only: pre-roughed stock from 0 to 0.2 above the target. This declaration does not confirm physical stock.",
+              "description": "For a rotary radius grid only: pre-roughed stock from 0 to 0.2 mm above the target. This declaration does not confirm physical stock.",
               "default": 0.2,
               "x-solidcraft-unit-from": "units"
             },

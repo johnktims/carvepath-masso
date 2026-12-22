@@ -289,6 +289,116 @@ fn a_tab_another_parts_cut_runs_through_is_named_and_aligned_ones_are_not() {
     assert!(floor_at(&profile(&shared, &p).unwrap(), [40.0, 15.0]) >= -7.0 - 1e-6);
 }
 
+/// How much of each tab the whole toolpath leaves, 0 to 1, for tabs on a straight stretch of cut.
+fn left(regions: &[Region], p: &ProfileParams) -> Vec<f64> {
+    let op = profile(regions, p).unwrap();
+    let r = p.tool.diameter / 2.0;
+    let mut deep = Vec::new();
+    for w in op.passes.iter().flat_map(|q| q.moves.windows(2)) {
+        let (a, b) = (w[0].to, w[1].to);
+        let n = ((a[0] - b[0]).hypot(a[1] - b[1]) / 0.1).ceil().max(1.0) as usize;
+        let at = (0..=n).map(|i| i as f64 / n as f64).map(|t| -> [f64; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) });
+        deep.extend(at.filter(|q| q[2] < p.tab_thickness - p.depth - 1e-6));
+    }
+    let one = |c: &Centre| {
+        let (n, mut kept) = (20, 0);
+        for i in 0..n {
+            for j in 0..n {
+                let (u, v) = (p.tab_length * ((i as f64 + 0.5) / n as f64 - 0.5), 2.0 * r * ((j as f64 + 0.5) / n as f64 - 0.5));
+                let q = [c.at[0] + c.along[0] * u - c.along[1] * v, c.at[1] + c.along[1] * u + c.along[0] * v];
+                kept += usize::from(deep.iter().all(|d| (d[0] - q[0]).hypot(d[1] - q[1]) >= r - 0.02));
+            }
+        }
+        kept as f64 / (n * n) as f64
+    };
+    tab_spots(regions, p).iter().map(|s| s.centres.iter().map(one).fold(1.0, f64::min)).collect()
+}
+
+/// An 80 x 60 part with a notch `w` wide in its top edge.
+fn notched(w: f64) -> Region {
+    part(vec![[20.0, 20.0], [100.0, 20.0], [100.0, 80.0], [60.0 + w, 80.0], [60.0 + w, 35.0], [60.0, 35.0], [60.0, 80.0], [20.0, 80.0]])
+}
+fn quarter_inch() -> ProfileParams {
+    ProfileParams { tool: Tool { diameter: 6.35, ..params().tool }, tab_length: 6.0, ..params() }
+}
+
+#[test]
+fn a_tab_its_own_cut_comes_back_through_is_named() {
+    let gone = Some(Trouble::CutAway);
+    let r = [notched(8.0)];
+    for final_pass in [0.0, 0.5] {
+        let on = |a: P2, b: P2| ProfileParams { final_pass, placed_tabs: cross(&r, a, b), ..quarter_inch() };
+        // The line ends in the notch: the cut down its other side takes most of the tab.
+        let p = on([10.0, 60.0], [64.0, 60.0]);
+        assert_eq!(trouble(&r, &p), [None, gone]);
+        assert!(left(&r, &p)[1] < 0.3, "it really is cut: {:?}", left(&r, &p));
+        assert_eq!(profile(&r, &p).unwrap().warnings, ["placed tab 2 is cut into where the cut runs past it again"]);
+        // Slanting across it, the two tabs are not level.
+        let p = on([50.0, 50.0], [80.0, 70.0]);
+        assert_eq!(trouble(&r, &p), [gone; 2]);
+        assert!(left(&r, &p).iter().all(|&l| l < 0.5));
+        // Straight across, each side holds up the other's.
+        let p = on([10.0, 60.0], [110.0, 60.0]);
+        assert_eq!(trouble(&r, &p), [None; 4]);
+        assert!(left(&r, &p).iter().all(|&l| l > 0.99), "{:?}", left(&r, &p));
+        assert!(profile(&r, &p).unwrap().warnings.is_empty());
+    }
+    // Inside a slot, one tab and two across from each other.
+    let slot = [part(rect(0.0, 0.0, 60.0, 7.0))];
+    let p = ProfileParams { side: Side::Inside, placed_tabs: vec![[30.0, 0.0]], ..params() };
+    assert_eq!(trouble(&slot, &p), [gone]);
+    assert!(left(&slot, &p)[0] < 0.3);
+    let p = ProfileParams { placed_tabs: vec![[30.0, 0.0], [30.0, 7.0]], ..p };
+    assert_eq!(trouble(&slot, &p), [None; 2]);
+    assert!(left(&slot, &p).iter().all(|&l| l > 0.99));
+}
+
+#[test]
+fn an_ordinary_corner_or_curve_is_no_trouble() {
+    let shapes = [rect(0.0, 0.0, 60.0, 50.0), vec![[0.0, 0.0], [60.0, 0.0], [30.0, 51.96]], circle([0.0, 0.0], 15.0)];
+    for final_pass in [0.0, 0.5] {
+        for outer in &shapes {
+            let first = outer[0];
+            for along in [0.0, 1.0, 2.0, 4.0, 7.0, 12.0] {
+                let at = if outer.len() > 4 { first } else { [along, 0.0] };
+                let p = ProfileParams { final_pass, placed_tabs: vec![at], ..quarter_inch() };
+                assert_eq!(trouble(&[part(outer.clone())], &p), [None], "{at:?} of {} points", outer.len());
+            }
+        }
+        // Inside a square corner, from as near as the cutter comes.
+        for along in [3.175, 4.0, 5.0, 7.0, 12.0] {
+            let p = ProfileParams { side: Side::Inside, final_pass, placed_tabs: vec![[along, 0.0]], ..quarter_inch() };
+            assert_eq!(trouble(&[part(shapes[0].clone())], &p), [None], "inside, {along} from the corner");
+        }
+    }
+}
+
+#[test]
+fn no_tab_is_cut_into_without_a_word() {
+    // Notches and slots of many widths, tabs level and not, measured on the toolpath itself.
+    let mut named = 0;
+    for w in [6.6, 8.0, 9.5, 12.5, 20.0] {
+        for final_pass in [0.0, 0.5] {
+            for (tab_shape, slip) in [TabShape::Flat, TabShape::Ramped].iter().flat_map(|s| [0.0, 0.7, 2.0, 5.0, 9.0, 30.0].map(|d| (*s, d))) {
+                let slot = [part(rect(0.0, 0.0, 90.0, w))];
+                for (r, side, at) in [
+                    ([notched(w)], Side::Outside, vec![[60.0, 48.0], [60.0 + w, 48.0 + slip]]),
+                    (slot, Side::Inside, vec![[30.0, 0.0], [30.0 + slip, w]]),
+                ] {
+                    let p = ProfileParams { side, tab_shape, final_pass, placed_tabs: at, ..quarter_inch() };
+                    for (t, l) in trouble(&r, &p).into_iter().zip(left(&r, &p)) {
+                        let what = format!("{side:?} {w} wide, {final_pass} final, {tab_shape:?}, {slip} apart: {t:?}, {l} left");
+                        assert!(t == Some(Trouble::CutAway) || l > 0.85, "{what}");
+                        assert!(t != Some(Trouble::CutAway) || l < 0.97, "{what}");
+                        named += usize::from(t == Some(Trouble::CutAway));
+                    }
+                }
+            }
+        }
+    }
+    assert!(named > 50, "{named}");
+}
+
 // -------------------------------------------------------- kept in a design ----
 
 fn sketch(w: f64) -> Sketch {

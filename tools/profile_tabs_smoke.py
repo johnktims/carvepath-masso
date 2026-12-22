@@ -224,6 +224,30 @@ with tempfile.TemporaryDirectory() as folder:
         new.run(line(new, a, b) + [tabs(new, line=picks())], src=design, fails="no tab to add")
     print("one contour crossed four times: four tabs; along an edge, over a shape not cut, past everything: none")
 
+    # ---- A notch hardly wider than the cutter: its other side is cut through a tab that has none
+    # across from it, which is said; a line straight across gives both sides one and they hold.
+    notch = [[20, 20], [100, 20], [100, 80], [68, 80], [68, 35], [60, 35], [60, 80], [20, 80]]
+    design = folder / "notch.sc"
+    new.run(setup(new) + sketch(new, "Parts", new.step("sketch.line", closed=True, points=notch)) + [profile(new, count=1)], save=design)
+    for b, bad in (([64, 60], [False, True]), ([110, 60], [False] * 4)):
+        steps = line(new, [10, 60], b)
+        preview = new.run(steps + [new.step("carvepath.profile-tabs", preview=True, line=picks()), new.step("inspect.measure")], src=design)
+        boxes = sorted((x["bbox"]["min"][0], x["bbox"]["max"][0], x["bbox"]["max"][2] - x["bbox"]["min"][2]) for x in preview[-1]["bodies"])
+        if any(bad):
+            assert len(boxes) == 2 and abs(boxes[1][2] - 4 * THICK) < 1e-6, boxes
+        else:
+            # The notch's two blocks overlap and show as one, wall to wall.
+            assert len(boxes) == 3 and math.dist(boxes[1], (60, 68, THICK)) < 1e-6, boxes
+        out = new.run(steps + [tabs(new, line=picks()), new.export("notch")], src=design)
+        warned = [bool(t["warning"]) for t in out[-2]["tabs"]]
+        assert warned == bad, out[-2]
+        # The material itself: how low the cutter's flat end comes over the tab beside the wall at X60.
+        program = cut_by(new.program("notch"))
+        low = min(z for x, y, z in program if math.hypot(x - 64, y - 60) < TOOL / 2 - 0.05)
+        assert (low == -DEPTH) == any(bad), low
+        assert ("cut into where the cut runs past it again" in new.program("notch")) == any(bad)
+    print("a tab the other side of a notch cuts through is crossed out and warned of; level ones hold")
+
     # ---- The preview marks the tabs, and says nothing is wrong before a line is picked.
     design = folder / "two.sc"
     new.run(setup(new) + two(new) + [profile(new)] + across(new), save=design)

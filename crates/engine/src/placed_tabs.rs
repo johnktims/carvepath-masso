@@ -134,7 +134,7 @@ pub enum Trouble {
     OutOfReach,
     /// Its shape's cut is too short for a tab: none of it reaches full depth.
     WholeLoop,
-    /// Another shape's cut runs through it.
+    /// The cut runs past it again and through it: another shape's, or its own in a narrow notch.
     CutAway,
     /// Made this far from where it was placed, the nearest the cutter comes, mm.
     Moved(f64),
@@ -227,7 +227,7 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> Vec<Spot> {
     for s in out.iter_mut().filter(|s| matches!(s.trouble, None | Some(Trouble::Moved(_)))) {
         if s.centres.iter().any(|c| cut.span >= ring_length(&cut.loops[c.shape][c.ring])) {
             s.trouble = Some(Trouble::WholeLoop);
-        } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c)) {
+        } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c) || lost_to_own(cut, &on, s.at, c) > MOST_LOST) {
             s.trouble = Some(Trouble::CutAway);
         } else if s.trouble.is_none() {
             let joined = s.centres.iter().any(|c| {
@@ -328,6 +328,64 @@ fn cut_away(cut: &Cut, on: &[Vec<Vec<f64>>], boxes: &[Vec<[f64; 4]>], own: &Cent
     false
 }
 
+/// The most of a tab its own loop may cut into without a word: the sampling of a tight curve.
+const MOST_LOST: f64 = 0.05;
+
+/// How much of the tab at `own` (placed at `at` on the outline) its own loop cuts away where it
+/// comes back past it, as on the other side of a narrow notch: 0 for none, 1 for all. The cut
+/// running on from the tab, straight or round a corner, doesn't count.
+fn lost_to_own(cut: &Cut, on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
+    const STEP: f64 = 0.25;
+    const SLACK: f64 = 0.05;
+    let ring = &cut.loops[own.shape][own.ring];
+    let tabs = &on[own.shape][own.ring];
+    let perimeter = ring_length(ring);
+    let here = nearest_along(ring, own.at).0;
+    let (c, t) = (own.at, own.along);
+    let radius = cut.tool_diameter / 2.0;
+    let length = cut.lift - cut.tool_diameter;
+    let reach = length / 2.0 + 2.0 * cut.tool_diameter + cut.last;
+    // The passes before the final one run further from the outline, on this side of the loop.
+    let away = if (c[0] - at[0]) * -t[1] + (c[1] - at[1]) * t[0] >= 0.0 { cut.last } else { -cut.last };
+    let half = (perimeter / 2.0 / STEP).floor() as usize;
+    let mut back: Vec<P2> = Vec::new();
+    for way in [1.0, -1.0] {
+        // Running on until it turns back towards the tab or has left it.
+        let mut running_on = true;
+        for k in 0..=half {
+            let s = (here + way * k as f64 * STEP).rem_euclid(perimeter);
+            let q = point_at(ring, s);
+            let d = direction(ring, s);
+            let near = dist(q, c) <= reach;
+            running_on &= near && d[0] * t[0] + d[1] * t[1] > -0.2;
+            if running_on || !near || tabs.iter().any(|&o| arc_between(o, s, perimeter) <= cut.lift / 2.0 + 1e-6) {
+                continue;
+            }
+            back.push(q);
+            if cut.last > 0.0 {
+                back.push([q[0] - d[1] * away, q[1] + d[0] * away]);
+            }
+        }
+    }
+    if back.is_empty() {
+        return 0.0;
+    }
+    // The tab: its length along the loop, the cutter's width across it.
+    const ALONG: usize = 24;
+    const ACROSS: usize = 12;
+    let mut lost = 0;
+    for i in 0..ALONG {
+        let s = (here + length * ((i as f64 + 0.5) / ALONG as f64 - 0.5)).rem_euclid(perimeter);
+        let (q, d) = (point_at(ring, s), direction(ring, s));
+        for j in 0..ACROSS {
+            let w = cut.tool_diameter * ((j as f64 + 0.5) / ACROSS as f64 - 0.5);
+            let q = [q[0] - d[1] * w, q[1] + d[0] * w];
+            lost += usize::from(back.iter().any(|&b| dist(b, q) < radius - SLACK));
+        }
+    }
+    lost as f64 / (ALONG * ACROSS) as f64
+}
+
 /// What to say of the placed tabs that can't be cut as asked, counted from 1 as the Profile Tabs
 /// form lists them. No brackets: G-code comments can't hold them.
 pub fn warnings(spots: &[Spot]) -> Vec<String> {
@@ -348,7 +406,7 @@ pub fn warnings(spots: &[Spot]) -> Vec<String> {
             "is longer than the cut around its shape, which stays uncut at the bottom",
             "are longer than the cut around their shape, which stays uncut at the bottom",
         ),
-        say(which(&|t| *t == Trouble::CutAway), "is cut away by the cut around another shape", "are cut away by the cut around another shape"),
+        say(which(&|t| *t == Trouble::CutAway), "is cut into where the cut runs past it again", "are cut into where the cut runs past them again"),
         say(
             which(&|t| matches!(t, Trouble::Moved(_))),
             &format!("is made up to {furthest:.1} mm from where it is placed, the nearest the cutter comes"),

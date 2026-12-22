@@ -253,8 +253,8 @@ the automatic tabs into placed ones** makes a Profile's evenly spaced tabs yours
 The tabs' length, thickness and shape (flat or ramped) are the Profile's, set in its form. Placed
 tabs come on top of its automatic ones; set its tabs to 0 for placed ones only. They are kept on
 the part's outline, so they stay beside the same spot when the side, cutter or allowance changes.
-A tab that can't be cut as asked (it would run into another, or its spot is not reached by the
-cutter) shows as a cross in the view and as a warning on the toolpath. When a shape moves or
+A tab that can't be cut as asked (it would run into another, the cutter can't reach its spot, or
+the cut runs past it again and through it, as down the other side of a narrow notch) shows as a cross in the view and as a warning on the toolpath. When a shape moves or
 changes from under its tabs, the Toolpaths panel says which are off it, and Redraw and Export
 refuse the toolpath until they are moved or deleted; tabs still on an outline stay where they are.
 
