@@ -332,7 +332,7 @@ fn an_automatic_tab_on_a_thin_strip_in_a_slot_is_warned_of() {
                     }
                     let op = profile(&r, &p).unwrap();
                     let wide = bridge(&op, TOP, [30.0, 5.0], [-12.0, -12.0]);
-                    let told = op.warnings.iter().any(|w| w.contains("joins material thinner than half its length"));
+                    let told = op.warnings.iter().any(|w| w.contains("holds on only through material thinner than half its length"));
                     let count = if told { &mut named } else { &mut quiet };
                     count[usize::from(final_pass > 0.0)] += 1;
                     if if told { wide > 3.35 } else { wide < 2.65 } {

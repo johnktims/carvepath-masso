@@ -261,7 +261,8 @@ a square inside one a tab half as long as the cutter is wide can hold nothing at
 end a cutter's width from the corner to have all of it, or make the tabs longer. A tab is
 also marked when the material it joins, on the part or beside it, is thinner than half its length:
 where two walls are little more than two cutters apart, only a sliver is left between them, and tabs
-level with each other across a narrower notch join the part to nothing but itself. Move it to where
+level with each other across a narrower notch join the part to nothing but itself. Parts tabbed to
+each other need a tab to the sheet as well. Move it to where
 more is left on both sides of the cut. When a shape moves or changes from under
 its tabs, the Toolpaths panel says which are off it, and Redraw and Export refuse the toolpath until
 they are moved or deleted; tabs still on an outline stay where they are.

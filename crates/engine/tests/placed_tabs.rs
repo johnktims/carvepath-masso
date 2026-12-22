@@ -403,7 +403,7 @@ fn a_tab_its_own_cut_comes_back_through_is_named() {
         assert_eq!(
             profile(&r, &p).unwrap().warnings,
             [
-                "placed tabs 2 and 3 join material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut"
+                "placed tabs 2 and 3 hold on only through material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut"
             ]
         );
     }
@@ -506,6 +506,65 @@ fn a_tab_on_a_thin_arm_is_named() {
     assert_eq!(rooms(vec![[80.0, 20.0]]), [THIN]);
     assert_eq!(rooms(vec![[0.0, 20.0]]), [None]);
     assert_eq!(rooms(vec![[80.0, 20.0], [0.0, 20.0]]), [None; 2]);
+    // The same with two like halves: each needs one.
+    let halves = |at: Vec<P2>| {
+        let outline = vec![
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 19.0],
+            [60.0, 19.0],
+            [60.0, 0.0],
+            [100.0, 0.0],
+            [100.0, 40.0],
+            [60.0, 40.0],
+            [60.0, 21.0],
+            [40.0, 21.0],
+            [40.0, 40.0],
+            [0.0, 40.0],
+        ];
+        trouble(&[part(outline)], &ProfileParams { placed_tabs: at, ..quarter_inch() })
+    };
+    assert_eq!([halves(vec![[0.0, 20.0]]), halves(vec![[100.0, 20.0]])], [[THIN], [THIN]]);
+    assert_eq!(halves(vec![[0.0, 20.0], [100.0, 20.0]]), [None; 2]);
+}
+
+#[test]
+fn large_open_areas_are_not_searched() {
+    // Metres across, which any search of the area itself would take minutes and gigabytes for.
+    let s = 6000.0;
+    let m = s / 2.0;
+    // A frame round an opening whose only way out is a 14 mm gap.
+    let frame = |gap: f64| {
+        let (a, b) = (m + 20.0 - gap / 2.0, m + 20.0 + gap / 2.0);
+        let (i, o) = (s + 20.0, s + 40.0);
+        [part(vec![[0.0, 0.0], [o, 0.0], [o, o], [b, o], [b, i], [i, i], [i, 20.0], [20.0, 20.0], [20.0, i], [a, i], [a, o], [0.0, o]])]
+    };
+    for final_pass in [0.0, 0.5] {
+        let p = |at: Vec<P2>| ProfileParams { final_pass, placed_tabs: at, ..quarter_inch() };
+        let inside = vec![[20.0, 1000.0], [20.0, 3000.0], [3000.0, 20.0]];
+        assert_eq!(trouble(&frame(14.0), &p(inside.clone())), [THIN; 3]);
+        assert_eq!(trouble(&frame(20.0), &p(inside)), [None; 3]);
+        assert_eq!(trouble(&frame(14.0), &p(vec![[0.0, 3000.0]])), [None]);
+    }
+    // Two panels joined by a neck, tabs on the smaller.
+    let panels = [part(vec![
+        [0.0, 0.0],
+        [s, 0.0],
+        [s, m - 1.0],
+        [s + 30.0, m - 1.0],
+        [s + 30.0, 0.0],
+        [2.0 * s + 60.0, 0.0],
+        [2.0 * s + 60.0, s + 30.0],
+        [s + 30.0, s + 30.0],
+        [s + 30.0, m + 1.0],
+        [s, m + 1.0],
+        [s, s],
+        [0.0, s],
+    ])];
+    let small: Vec<P2> = (1..10).map(|i| [0.0, 600.0 * f64::from(i)]).collect();
+    assert_eq!(trouble(&panels, &ProfileParams { placed_tabs: small.clone(), ..quarter_inch() }), [THIN; 9]);
+    let both = [small, vec![[2.0 * s + 60.0, m]]].concat();
+    assert_eq!(trouble(&panels, &ProfileParams { placed_tabs: both, ..quarter_inch() }), [None; 10]);
 }
 
 #[test]
@@ -516,8 +575,23 @@ fn a_tab_between_two_parts_is_named_by_what_is_left_between_them() {
         // A strip of the sheet, and enough of it.
         assert_eq!(trouble(&r(14.0), &p(vec![[60.0, 30.0]])), [THIN]);
         assert_eq!(trouble(&r(20.0), &p(vec![[60.0, 30.0]])), [None]);
-        // Level with each other, they hold on to the other part.
-        assert_eq!(trouble(&r(14.0), &p(vec![[60.0, 30.0], [74.0, 30.0]])), [None; 2]);
+        // Level with each other, they hold on to the other part, which must be held to the sheet: by
+        // a tab of its own, or by this part's others.
+        for gap in [6.35, 7.0, 10.0, 14.0] {
+            let level = vec![[60.0, 30.0], [60.0 + gap, 30.0]];
+            let with = |more: P2| p([level.clone(), vec![more]].concat());
+            let bridged = |p: &ProfileParams| bridge(&profile(&r(gap), p).unwrap(), -7.0, [30.0, 30.0], [30.0, -9.0]);
+            assert_eq!(trouble(&r(gap), &p(level.clone())), [THIN; 2], "{gap} mm apart, loose as a pair");
+            assert!(bridged(&p(level.clone())) < 1.5);
+            for more in [[120.0 + gap, 30.0], [0.0, 30.0]] {
+                assert_eq!(trouble(&r(gap), &with(more)), [None; 3], "{gap} mm apart, held at {more:?}");
+                let wide = bridged(&with(more));
+                assert!(wide > 3.35, "{gap} mm apart, {final_pass} final, {more:?}: {wide}");
+            }
+        }
+        // The other part's own tab has to hold too: this one is on a strip.
+        let three = [r(14.0).to_vec(), vec![part(rect(134.0 + 14.0, 0.0, 200.0, 60.0))]].concat();
+        assert_eq!(trouble(&three, &p(vec![[60.0, 30.0], [74.0, 30.0], [134.0, 30.0]])), [THIN; 3]);
     }
     // A small part in the big one's hole holds on to the hole's waste.
     let hole = vec![[20.0, 20.0], [20.0, 100.0], [100.0, 100.0], [100.0, 20.0]];

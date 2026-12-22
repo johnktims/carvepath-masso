@@ -24,8 +24,8 @@ pub fn bridge(op: &Operation, top: f64, inside: P2, outside: P2) -> f64 {
         }
     }
     let r = op.tool.diameter / 2.0;
-    let lo = deep.iter().fold([f64::MAX; 2], |m, s| [m[0].min(s.0[0]), m[1].min(s.0[1])]).map(|v| v - 10.0);
-    let hi = deep.iter().fold([f64::MIN; 2], |m, s| [m[0].max(s.0[0]), m[1].max(s.0[1])]).map(|v| v + 10.0);
+    let lo = deep.iter().fold([f64::MAX; 2], |m, s| [m[0].min(s.0[0]).min(s.1[0]), m[1].min(s.0[1]).min(s.1[1])]).map(|v| v - 10.0);
+    let hi = deep.iter().fold([f64::MIN; 2], |m, s| [m[0].max(s.0[0]).max(s.1[0]), m[1].max(s.0[1]).max(s.1[1])]).map(|v| v + 10.0);
     let n = [((hi[0] - lo[0]) / H) as usize + 1, ((hi[1] - lo[1]) / H) as usize + 1];
     // How far each place is from the cut, in micrometres.
     let mut known: Vec<Option<i64>> = vec![None; n[0] * n[1]];

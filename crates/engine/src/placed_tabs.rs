@@ -6,7 +6,7 @@
 //! the outline by the cutter's compensation, whatever tool, side or allowance is set later.
 
 use crate::ops::{nearest_along, point_at, ring_length};
-use crate::tab_hold::{Down, Loop, Material};
+use crate::tab_hold::{Down, Line, Loop, Material};
 use crate::{P2, Region, dist, signed_area};
 use std::collections::BTreeSet;
 
@@ -253,8 +253,14 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>,
     let boxes: Vec<Vec<[f64; 4]>> = cut.loops.iter().map(|loops| loops.iter().map(|l| bbox(l)).collect()).collect();
     let walks: Vec<Vec<Walk>> = cut.loops.iter().map(|loops| loops.iter().map(|l| Walk::new(l)).collect()).collect();
     let too_narrow = |width: f64| width < (cut.lift - cut.tool_diameter) / 2.0;
-    let mut hold = Hold { cut, walks: &walks, on: &on, material: None, body: vec![None; cut.loops.iter().map(Vec::len).sum()] };
-    let mut thin = |c: &Centre| !hold.enough(c);
+    // Whether each tab holds on to enough, as in `on`; looked into only once a tab needs it.
+    let mut holds: Option<Vec<Vec<Vec<bool>>>> = None;
+    let mut thin = |c: &Centre| {
+        let here = nearest_along(&cut.loops[c.shape][c.ring], c.at).0;
+        let tab = on[c.shape][c.ring].iter().position(|&s| s == here);
+        let holds = holds.get_or_insert_with(|| hold_on(cut, &walks, &on));
+        tab.is_some_and(|i| !holds[c.shape][c.ring][i])
+    };
     for s in out.iter_mut().filter(|s| matches!(s.trouble, None | Some(Trouble::Moved(_)))) {
         if s.centres.iter().any(|c| cut.span >= ring_length(&cut.loops[c.shape][c.ring])) {
             s.trouble = Some(Trouble::WholeLoop);
@@ -292,39 +298,12 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>,
     (out, weak)
 }
 
-/// Whether tabs join enough on both sides, looked into only once a tab needs it.
-struct Hold<'a> {
-    cut: &'a Cut<'a>,
-    walks: &'a [Vec<Walk<'a>>],
-    on: &'a [Vec<Vec<f64>>],
-    material: Option<Material<'a>>,
-    /// Whether any tab on each loop holds the widest part of what is inside it, where known.
-    body: Vec<Option<bool>>,
-}
-
-impl Hold<'_> {
-    /// Whether the tab at `c` joins material at least half as wide as it is long on both sides, and
-    /// the tabs on its loop hold more than a lobe of what is inside it.
-    fn enough(&mut self, c: &Centre) -> bool {
-        let (cut, walks, on) = (self.cut, self.walks, self.on);
-        let material = self.material.get_or_insert_with(|| left_standing(cut, walks, on));
-        let own = loop_number(cut, c);
-        let walk = &walks[c.shape][c.ring];
-        if !material.holds(own, &middle_line(cut, walk, nearest_along(walk.ring, c.at).0)) {
-            return false;
-        }
-        *self.body[own].get_or_insert_with(|| {
-            on[c.shape][c.ring].iter().any(|&s| {
-                let line = middle_line(cut, walk, s);
-                material.holds(own, &line) && material.holds_the_body(own, &line)
-            })
-        })
-    }
-}
-
-/// Which loop of the whole cut a tab is on, counted through all the shapes.
-fn loop_number(cut: &Cut, c: &Centre) -> usize {
-    cut.loops[..c.shape].iter().map(Vec::len).sum::<usize>() + c.ring
+/// Whether each tab in `on` (by where it is along its loop) joins enough material on both sides.
+fn hold_on(cut: &Cut, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>]) -> Vec<Vec<Vec<bool>>> {
+    let loops = walks.iter().flatten().zip(on.iter().flatten()).enumerate();
+    let tabs: Vec<Line> = loops.flat_map(|(own, (walk, tabs))| tabs.iter().map(move |&s| (own, middle_line(cut, walk, s)))).collect();
+    let mut holds = left_standing(cut, walks, on).holds(&tabs).into_iter();
+    on.iter().map(|rings| rings.iter().map(|tabs| holds.by_ref().take(tabs.len()).collect()).collect()).collect()
 }
 
 /// The middle line of the tab at `here` along its loop, from one end of it to the other.
@@ -641,8 +620,8 @@ pub fn warnings(spots: &[Spot]) -> Vec<String> {
         ),
         say(
             which(&|t| *t == Trouble::Thin),
-            "joins material thinner than half its length, which will not hold well: move it to where more is left on both sides of the cut",
-            "join material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut",
+            "holds on only through material thinner than half its length, which will not hold well: move it to where more is left on both sides of the cut",
+            "hold on only through material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut",
         ),
         say(
             which(&|t| matches!(t, Trouble::Moved(_))),
@@ -679,9 +658,9 @@ pub(crate) fn weak_warnings(weak: Weak, avoiding: bool) -> Vec<String> {
     });
     let thin = (weak.thin > 0).then(|| {
         let what = if weak.thin == 1 {
-            "1 automatic tab joins material thinner than half its length".into()
+            "1 automatic tab holds on only through material thinner than half its length".into()
         } else {
-            format!("{} automatic tabs join material thinner than half their length", weak.thin)
+            format!("{} automatic tabs hold on only through material thinner than half their length", weak.thin)
         };
         format!("{what}, which will not hold well: {instead} where more is left on both sides of the cut")
     });
