@@ -17,7 +17,7 @@ from manifest import PREFIX, expanded, resolve  # noqa: E402
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 MANIFEST = os.path.join(ROOT, "packaging", "plugin", "plugin.json")
 TABLE = os.path.join(ROOT, "crates", "plugin", "src", "units_table.rs")
-SKIP = {"job-setup", "material-setup", "toolpaths", "tool-database", "tool-new", "tool-copy", "tool-delete", "toolpath-edit", "toolpath-up", "toolpath-down", "toolpath-delete", "toolpath-redraw", "toolpath-redraw-changed", "toolpaths-manage", "tool-edit", "tool-settings", "tool-library"}
+SKIP = {"job-setup", "profile-tabs", "material-setup", "toolpaths", "tool-new", "tool-copy", "tool-delete", "toolpath-edit", "toolpath-up", "toolpath-down", "toolpath-delete", "toolpath-redraw", "toolpath-redraw-changed", "toolpaths-manage", "tool-edit", "tool-settings", "tool-library"}
 UNITS = {"type": "string", "default": "mm", "oneOf": [{"const": "mm", "title": "Millimetres"}, {"const": "in", "title": "Inches"}],
          "description": "Units for this form's lengths and feeds (the Job Setup's, unless changed here)"}
 

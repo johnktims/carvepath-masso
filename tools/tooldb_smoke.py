@@ -97,15 +97,23 @@ def run(commands, design=None, save=None, plugins="plugins"):
     return [r.get("result", r) for r in json.loads(result.stdout)]
 
 
+def event(kind, path, row=None, value=None):
+    """What the panel sends for a click or an edit; SolidCraft checks the panel declares it."""
+    it = {"panel": "tool-database", "event": kind, "path": path, "row": row, "value": value}
+    out = step("tool-library", **it)
+    out["params"]["ui_event"] = it
+    return out
+
+
 def panel(path, value, design="job.sc"):
     """A change in the Tool Database panel: what it shows, and the tool it is editing."""
     kind = "flag" if isinstance(value, bool) else "text"
-    out = run([step("tool-database", panel="tool-database", event="change", path=path, value={kind: value})], design, design)[0]
+    out = run([event("change", path, value={kind: value})], design, design)[0]
     return out
 
 
 def pick(tool_id, design="job.sc"):
-    return run([step("tool-database", panel="tool-database", event="select", path="/tools", row=f"{tool_id}#1")], design, design)[0]
+    return run([event("select", "/tools", row=f"{tool_id}#1")], design, design)[0]
 
 
 def library(name="shop"):

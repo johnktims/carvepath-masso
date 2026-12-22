@@ -23,6 +23,7 @@
       "sketch.inspect",
       "sketch.create",
       "sketch.options",
+      "sketch.line",
       "sketch.line3d",
       "sketch.finish",
       "sketch.set_color",
@@ -30,6 +31,7 @@
       "inspect.measure",
       "view.pick",
       "model.mesh",
+      "solid.extrude",
       "plugin.preview"
     ],
     "limits": {
@@ -819,6 +821,17 @@
               "title": "Keep tabs off corners and curves",
               "description": "Move each tab onto a straight stretch of the cut where there is one nearby, so it is easier to clean up"
             },
+            "placed_tabs": {
+              "type": "string",
+              "title": "Placed tabs",
+              "description": "Tabs placed one by one, set by Profile Tabs"
+            },
+            "keep_placed_tabs": {
+              "type": "boolean",
+              "default": true,
+              "title": "Keep the tabs placed with Profile Tabs",
+              "description": "Off: this toolpath's placed tabs are deleted, and only those above are made"
+            },
             "tool_diameter": {
               "$ref": "#/$defs/tool_diameter",
               "description": "End mill diameter",
@@ -856,6 +869,177 @@
           {
             "kind": "menu",
             "name": "Profile"
+          }
+        ],
+        "dialog_hook": true
+      },
+      {
+        "name": "profile-tabs",
+        "kind": "command",
+        "effect": "edit",
+        "input_schema": {
+          "type": "object",
+          "description": "Place holding tabs on a Profile where a line drawn across its parts crosses them, or one by one. The view shows the tabs before you accept them, with a cross for one that can't be cut as asked.",
+          "properties": {
+            "units": {
+              "$ref": "#/$defs/units"
+            },
+            "toolpath": {
+              "type": "string",
+              "title": "Profile",
+              "description": "The Profile toolpath whose tabs to change",
+              "x-solidcraft-choices": "hook"
+            },
+            "action": {
+              "type": "string",
+              "default": "line",
+              "title": "Do",
+              "oneOf": [
+                {
+                  "const": "line",
+                  "title": "Add tabs along a line"
+                },
+                {
+                  "const": "add",
+                  "title": "Add one tab"
+                },
+                {
+                  "const": "move",
+                  "title": "Move a tab"
+                },
+                {
+                  "const": "delete",
+                  "title": "Delete a tab"
+                },
+                {
+                  "const": "delete_stale",
+                  "title": "Delete the tabs no longer on a shape"
+                },
+                {
+                  "const": "delete_all",
+                  "title": "Delete all placed tabs"
+                },
+                {
+                  "const": "convert",
+                  "title": "Turn the automatic tabs into placed ones"
+                }
+              ]
+            },
+            "line": {
+              "type": "array",
+              "title": "Line across the parts",
+              "description": "A straight sketch line: a tab goes wherever it crosses a shape the Profile cuts. Draw it in a sketch of its own",
+              "items": {
+                "type": "object"
+              },
+              "x-solidcraft-selection": {
+                "version": 1,
+                "accept": [
+                  "sketch_curve"
+                ]
+              },
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "line"
+                ]
+              }
+            },
+            "replace": {
+              "type": "boolean",
+              "default": false,
+              "title": "Replace the tabs placed before",
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "line"
+                ]
+              }
+            },
+            "delete_line": {
+              "type": "boolean",
+              "default": true,
+              "title": "Delete the line's sketch afterwards",
+              "description": "Only a sketch that holds nothing but the picked line",
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "line"
+                ]
+              }
+            },
+            "tab": {
+              "type": "string",
+              "title": "Tab",
+              "x-solidcraft-choices": "hook",
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "move",
+                  "delete"
+                ]
+              }
+            },
+            "point": {
+              "type": "array",
+              "title": "At a sketch point",
+              "description": "The tab goes on the outline nearest the point; or give X and Y",
+              "maxItems": 1,
+              "items": {
+                "type": "object"
+              },
+              "x-solidcraft-selection": {
+                "version": 1,
+                "accept": [
+                  "sketch_point"
+                ]
+              },
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "add",
+                  "move"
+                ]
+              }
+            },
+            "x": {
+              "type": "number",
+              "title": "X",
+              "description": "In the Profile's sketch, when no point is picked",
+              "x-solidcraft-unit-from": "units",
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "add",
+                  "move"
+                ]
+              }
+            },
+            "y": {
+              "type": "number",
+              "title": "Y",
+              "description": "In the Profile's sketch, when no point is picked",
+              "x-solidcraft-unit-from": "units",
+              "x-solidcraft-visible-when": {
+                "field": "action",
+                "in": [
+                  "add",
+                  "move"
+                ]
+              }
+            }
+          },
+          "x-solidcraft-icon": "icons/profile-tabs.svg",
+          "x-solidcraft-field-order": "declared"
+        },
+        "slots": [
+          {
+            "kind": "ribbon",
+            "name": "Profile Tabs"
+          },
+          {
+            "kind": "menu",
+            "name": "Profile Tabs"
           }
         ],
         "dialog_hook": true
@@ -1950,7 +2134,7 @@
             "stock_allowance": {
               "type": "number",
               "title": "Declared radial stock above target",
-              "description": "For a rotary radius grid only: pre-roughed stock from 0 to 0.2 mm above the target. This declaration does not confirm physical stock.",
+              "description": "For a rotary radius grid only: pre-roughed stock from 0 to 0.2 above the target. This declaration does not confirm physical stock.",
               "default": 0.2,
               "x-solidcraft-unit-from": "units"
             },
@@ -2537,6 +2721,7 @@
           "x-solidcraft-icon": "icons/tool-database.svg",
           "x-solidcraft-field-order": "declared",
           "x-solidcraft-preview": false,
+          "additionalProperties": true,
           "properties": {
             "action": {
               "type": "string",
@@ -2578,23 +2763,6 @@
             }
           }
         }
-      },
-      {
-        "name": "tool-database",
-        "kind": "command",
-        "effect": "edit",
-        "input_schema": {
-          "x-solidcraft-preview": false,
-          "type": "object",
-          "properties": {},
-          "description": "Show the Tool Database panel with this design's tool database",
-          "x-solidcraft-icon": "icons/tool-database.svg",
-          "x-solidcraft-field-order": "declared",
-          "additionalProperties": true,
-          "x-solidcraft-dialog": false
-        },
-        "slots": [],
-        "dialog_hook": false
       },
       {
         "name": "tool-new",
@@ -2979,6 +3147,7 @@
         "label": "Cut",
         "entries": [
           "profile",
+          "profile-tabs",
           "pocket",
           "drilling",
           "chamfer",

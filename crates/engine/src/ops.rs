@@ -624,6 +624,10 @@ pub struct ProfileParams {
     pub tab_length: f64,
     /// Tab thickness (height left above the bottom of the cut), mm.
     pub tab_thickness: f64,
+    /// Tabs placed one by one, besides the automatic ones: points on the shapes' outlines, in the
+    /// sketch's coordinates (see [`crate::placed_tabs`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub placed_tabs: Vec<P2>,
     /// Material left on the wall by the passes down, then cut away by one last pass at full
     /// depth, mm (0: none). Inside and outside only.
     pub final_pass: f64,
@@ -645,6 +649,7 @@ impl Default for ProfileParams {
             tab_avoid_corners: false,
             tab_length: 6.0,
             tab_thickness: 1.5,
+            placed_tabs: Vec::new(),
             final_pass: 0.0,
             step: 0.15,
         }
@@ -695,6 +700,101 @@ pub(crate) fn side_loops(region: &Region, side: Side, d: f64, step: f64) -> Vec<
         .collect()
 }
 
+/// A Profile's tabs on its cut, mm.
+struct TabPlan {
+    /// The height the cut is held up at.
+    top: f64,
+    /// The slope of a ramped tab's sides.
+    slope: f64,
+    /// The stretch held up: the tab plus the tool's width.
+    lift: f64,
+    /// The same with a ramped tab's ramps either side.
+    span: f64,
+}
+
+impl TabPlan {
+    fn of(p: &ProfileParams) -> TabPlan {
+        let lift = p.tab_length + p.tool.diameter;
+        let slope = tab_slope(&p.tool);
+        let span = lift + if p.tab_shape == TabShape::Ramped { 2.0 * p.tab_thickness / slope } else { 0.0 };
+        TabPlan { top: -(p.depth - p.tab_thickness), slope, lift, span }
+    }
+    /// The automatic tabs asked for on a loop this long.
+    fn wanted(&self, perimeter: f64, p: &ProfileParams) -> usize {
+        if p.tab_spacing > 0.0 { ((perimeter / p.tab_spacing).round() as usize).max(1) } else { p.tabs }
+    }
+    /// As many as fit with some cut between them: a loop too short for all of them gets fewer.
+    fn fit(&self, perimeter: f64, p: &ProfileParams) -> usize {
+        self.wanted(perimeter, p).min(((perimeter / self.span).ceil() as usize).saturating_sub(1))
+    }
+    /// The automatic tabs' centres on a loop, evenly spaced.
+    fn even(&self, ring: &[P2], p: &ProfileParams) -> Vec<P2> {
+        tab_centres(ring, self.fit(ring_length(ring), p), self.span, p.tab_avoid_corners)
+    }
+}
+
+/// How far the tool's centre runs outside a Profile's outline, mm.
+fn side_offset(p: &ProfileParams) -> f64 {
+    if p.side == Side::On { 0.0 } else { p.tool.radius() + p.allowance }
+}
+
+/// Where a Profile's placed tabs go on its cut, in their order, and what is wrong with any that
+/// can't be cut as asked: what [`profile`] cuts and warns of.
+pub fn tab_spots(regions: &[Region], p: &ProfileParams) -> Vec<crate::placed_tabs::Spot> {
+    if p.placed_tabs.is_empty() {
+        return Vec::new();
+    }
+    let plan = TabPlan::of(p);
+    let d = side_offset(p);
+    let loops: Vec<Vec<Vec<P2>>> =
+        regions.iter().map(|r| side_loops(r, p.side, d, p.step).into_iter().map(|(ring, _)| ring).collect::<Vec<_>>()).collect();
+    let automatic: Vec<Vec<Vec<P2>>> = loops.iter().map(|l| l.iter().map(|ring| plan.even(ring, p)).collect()).collect();
+    let cut = crate::placed_tabs::Cut {
+        loops: &loops,
+        automatic: &automatic,
+        offset: if p.side == Side::Inside { -d } else { d },
+        lift: plan.lift,
+        span: plan.span,
+        tool_diameter: p.tool.diameter,
+        last: if p.side == Side::On { 0.0 } else { p.final_pass },
+    };
+    crate::placed_tabs::spots(regions, &p.placed_tabs, &cut)
+}
+
+/// The placed tabs on the cut. One no longer on an outline is refused: without it the part would
+/// be cut free where a tab was counted on.
+fn place_tabs(regions: &[Region], p: &ProfileParams) -> Result<Vec<crate::placed_tabs::Spot>, Error> {
+    let spots = tab_spots(regions, p);
+    let stale: Vec<usize> =
+        spots.iter().enumerate().filter(|(_, s)| s.trouble == Some(crate::placed_tabs::Trouble::Stale)).map(|(i, _)| i + 1).collect();
+    if !stale.is_empty() {
+        return err(format!(
+            "{} of {} no longer on the outline of a shape that is cut: the shapes, or which are picked, changed. Move or delete {} with Profile Tabs",
+            crate::placed_tabs::numbered(&stale),
+            if stale.len() == 1 { format!("{} is", spots.len()) } else { format!("{} are", spots.len()) },
+            if stale.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    Ok(spots)
+}
+
+/// Where a Profile's automatic tabs are, as points on the outlines, to place them one by one.
+pub fn automatic_tabs(regions: &[Region], p: &ProfileParams) -> Vec<P2> {
+    let plan = TabPlan::of(p);
+    regions
+        .iter()
+        .flat_map(|region| {
+            let loops = side_loops(region, p.side, side_offset(p), p.step);
+            let centres: Vec<P2> = loops.iter().flat_map(|(ring, _)| plan.even(ring, p)).collect();
+            centres
+                .into_iter()
+                .filter_map(|c| crate::placed_tabs::nearest_outline(std::slice::from_ref(region), c))
+                .map(|(q, _)| q)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error> {
     p.tool.validate("profile")?;
     if !(p.depth > 0.0) {
@@ -703,7 +803,7 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     if !(p.tab_spacing >= 0.0) {
         return err("profile: the tab spacing can't be negative");
     }
-    let tabs_on = p.tabs > 0 || p.tab_spacing > 0.0;
+    let tabs_on = p.tabs > 0 || p.tab_spacing > 0.0 || !p.placed_tabs.is_empty();
     if tabs_on && !(p.tab_thickness > 0.0 && p.tab_thickness < p.depth && p.tab_length > 0.0) {
         return err("profile: tabs need a length and a thickness less than the cut depth");
     }
@@ -717,23 +817,18 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     if last > 0.0 && last >= p.tool.radius() {
         return err("profile: the final pass must be less than the tool's radius");
     }
-    let r = p.tool.radius();
-    let d = if p.side == Side::On { 0.0 } else { r + p.allowance };
+    let d = side_offset(p);
     let depths = pass_depths(p.depth, p.tool.pass_depth);
-    let tab_top = -(p.depth - p.tab_thickness);
-    // Tabs evenly spaced; the lifted stretch is the tab plus the tool's width, and a ramped
-    // tab's ramps either side.
-    let lift = p.tab_length + p.tool.diameter;
-    let slope = tab_slope(&p.tool);
-    let span = lift + if p.tab_shape == TabShape::Ramped { 2.0 * p.tab_thickness / slope } else { 0.0 };
-    let wanted = |perimeter: f64| -> usize { if p.tab_spacing > 0.0 { ((perimeter / p.tab_spacing).round() as usize).max(1) } else { p.tabs } };
-    // As many as fit with some cut between them: a loop too short for all of them gets fewer.
-    let fit = |perimeter: f64| -> usize { wanted(perimeter).min(((perimeter / span).ceil() as usize).saturating_sub(1)) };
-    let even_tabs = |ring: &[P2]| -> Vec<P2> { tab_centres(ring, fit(ring_length(ring)), span, p.tab_avoid_corners) };
+    let plan = TabPlan::of(p);
+    let (tab_top, lift, slope, span) = (plan.top, plan.lift, plan.slope, plan.span);
+    let wanted = |perimeter: f64| plan.wanted(perimeter, p);
+    let fit = |perimeter: f64| plan.fit(perimeter, p);
+    let even_tabs = |ring: &[P2]| plan.even(ring, p);
     let with_tabs = |pts: Vec<[f64; 3]>, perimeter: f64, intervals: &[(f64, f64)]| match p.tab_shape {
         TabShape::Flat => apply_tabs(&pts, perimeter, intervals, tab_top),
         TabShape::Ramped => apply_ramped_tabs(&pts, perimeter, intervals, tab_top, slope),
     };
+    let placed = place_tabs(regions, p)?;
     // Loops with fewer tabs than asked (and the fewest any got), and loops with none.
     let (mut fewer, mut fewest, mut bare) = (0, usize::MAX, 0);
     // Each outline is cut to full depth before the next, a shape's holes before its outline.
@@ -743,7 +838,7 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     let mut passes = Vec::new();
     // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
     let mut uncut = 0;
-    for region in regions {
+    for (r, region) in regions.iter().enumerate() {
         let before = passes.len();
         let finals = side_loops(region, p.side, d, p.step);
         let tabs: Vec<P2> = finals.iter().flat_map(|(ring, _)| even_tabs(ring)).collect();
@@ -757,6 +852,19 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         }
         let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
         let near = last + p.step + 1e-3;
+        // The tabs placed on this shape, on the final outline's loops and on the passes down.
+        let placed_on =
+            |l: usize| -> Vec<P2> { placed.iter().flat_map(|s| &s.centres).filter(|c| (c.shape, c.ring) == (r, l)).map(|c| c.at).collect() };
+        let mut placed_down: Vec<Vec<P2>> = if last > 0.0 { vec![Vec::new(); rough.len()] } else { (0..rough.len()).map(placed_on).collect() };
+        if last > 0.0 {
+            for c in placed.iter().flat_map(|s| &s.centres).filter(|c| c.shape == r).map(|c| c.at) {
+                // Beside it, `last` further out: more in a sharp corner, where the loops meet.
+                let beside = (0..rough.len()).map(|l| (l, nearest_along(&rough[l].0, c))).min_by(|x, y| x.1.1.total_cmp(&y.1.1));
+                if let Some((l, (s, _))) = beside.filter(|b| b.1.1 <= 6.0 * last + p.step) {
+                    placed_down[l].push(point_at(&rough[l].0, s));
+                }
+            }
+        }
         // The shape's holes before its outline, so the part is still held while they are cut:
         // the most deeply nested loops first, each level's passes down and then its final pass.
         // A shape without holes keeps one level, and today's order, even where the cutter bridges
@@ -773,11 +881,12 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         levels.sort_unstable_by(|a, b| b.cmp(a));
         levels.dedup();
         for level in levels {
-            for ((ring, material_inside), _) in rough.iter().zip(&rough_nest).filter(|(_, n)| **n == level) {
+            for (l, ((ring, material_inside), _)) in rough.iter().zip(&rough_nest).enumerate().filter(|(_, (_, n))| **n == level) {
                 let ring = orient(ring.clone(), *material_inside, p.direction);
                 let perimeter = ring_length(&ring);
-                let intervals =
+                let mut intervals =
                     if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
+                intervals.extend(placed_intervals(&ring, &placed_down[l], lift));
                 let mut prev = 0.0;
                 for &depth in &depths {
                     let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
@@ -787,10 +896,11 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
                 }
             }
             if last > 0.0 {
-                for ((ring, material_inside), _) in finals.iter().zip(&final_nest).filter(|(_, n)| **n == level) {
+                for (l, ((ring, material_inside), _)) in finals.iter().zip(&final_nest).enumerate().filter(|(_, (_, n))| **n == level) {
                     let ring = orient(ring.clone(), *material_inside, p.direction);
                     let perimeter = ring_length(&ring);
-                    let intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
+                    let mut intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
+                    intervals.extend(placed_intervals(&ring, &placed_on(l), lift));
                     // Down the cleared slot beside the wall, then once round at full depth.
                     let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
                     let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
@@ -812,6 +922,7 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         let had = if fewer == 1 { "1 shape has".to_string() } else { format!("{fewer} shapes have") };
         warnings.push(format!("{had} room for fewer tabs than asked, as few as {fewest}"));
     }
+    warnings.extend(crate::placed_tabs::warnings(&placed));
     Ok(Operation { name: "Profile".into(), tool: p.tool.clone(), passes, dwell_s: 0.0, warnings })
 }
 
@@ -894,7 +1005,7 @@ pub(crate) fn ring_length(ring: &[P2]) -> f64 {
 }
 
 /// The point `s` along a closed ring from its first point.
-fn point_at(ring: &[P2], s: f64) -> P2 {
+pub(crate) fn point_at(ring: &[P2], s: f64) -> P2 {
     let n = ring.len();
     let mut left = s;
     for i in 0..n {
@@ -911,7 +1022,7 @@ fn point_at(ring: &[P2], s: f64) -> P2 {
 
 /// Where on `ring` (arc length from its first point) the point nearest `q` lies, and how far
 /// from it.
-fn nearest_along(ring: &[P2], q: P2) -> (f64, f64) {
+pub(crate) fn nearest_along(ring: &[P2], q: P2) -> (f64, f64) {
     let n = ring.len();
     let (mut best, mut at, mut s) = (f64::MAX, 0.0, 0.0);
     for i in 0..n {
@@ -931,6 +1042,16 @@ fn nearest_along(ring: &[P2], q: P2) -> (f64, f64) {
 /// those of the centres within `within` of the ring.
 pub(crate) fn tab_intervals(ring: &[P2], centres: &[P2], within: f64, lift: f64) -> Vec<(f64, f64)> {
     centres.iter().map(|&c| nearest_along(ring, c)).filter(|&(_, dist)| dist <= within).map(|(at, _)| (at - lift / 2.0, at + lift / 2.0)).collect()
+}
+
+/// [`tab_intervals`] for placed tabs, whose centres are on `ring`. One can lie over the ring's
+/// first point: the part of it before that point is given at the ring's end too.
+fn placed_intervals(ring: &[P2], centres: &[P2], lift: f64) -> Vec<(f64, f64)> {
+    let perimeter = ring_length(ring);
+    let mut v = tab_intervals(ring, centres, 1e-6, lift);
+    let over: Vec<(f64, f64)> = v.iter().filter(|i| i.0 < 0.0).map(|i| (i.0 + perimeter, i.1 + perimeter)).collect();
+    v.extend(over);
+    v
 }
 
 // ----------------------------------------------------------------- pocket ----

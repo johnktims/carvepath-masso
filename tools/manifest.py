@@ -48,12 +48,15 @@ def expanded(m=None):
 
 
 def check(m=None):
-    """Problems with the manifest's `$defs`: refs that don't resolve, definitions nothing uses."""
+    """Problems with the manifest: too many entries, refs that don't resolve, unused `$defs`."""
     m = m if m is not None else json.load(open(MANIFEST))
     try:
         expanded(m)
     except ValueError as err:
         return [str(err)]
+    entries = m.get("runtime", {}).get("entries", [])
+    if len(entries) > 32:
+        return [f"runtime.entries has {len(entries)} entries: SolidCraft takes at most 32"]
     used = set()
 
     def walk(value):
@@ -67,7 +70,7 @@ def check(m=None):
             for v in value:
                 walk(v)
 
-    walk(m.get("runtime", {}).get("entries", []))
+    walk(entries)
     walk(m.get("$defs", {}))
     return [f"$defs.{name} is not used by any form" for name in m.get("$defs", {}) if name not in used]
 

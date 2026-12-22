@@ -27,6 +27,7 @@ pub mod job;
 pub mod laser;
 pub mod library;
 pub mod ops;
+pub mod placed_tabs;
 pub mod relief;
 pub mod setup;
 pub mod sides;

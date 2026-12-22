@@ -186,6 +186,19 @@ def profile():
     return ic
 
 
+def profile_tabs():
+    """Two parts seen from above, a line across them and a tab at each crossing."""
+    ic = Icon("Profile Tabs")
+    for x in (6, 36):
+        part = [(x, 10), (x + 22, 10), (x + 22, 54), (x, 54)]
+        ic.fill(part, P1)
+        ic.line(part, A3, 3, close=True)
+    ic.line([(2, 32), (62, 32)], INK, 2)
+    for x in (6, 28, 36, 58):
+        ic.line([(x, 26), (x, 38)], A2, 6)
+    return ic
+
+
 def pocket_icon():
     ic, g = Icon("Pocket"), Iso(cy=14, s=28)
     slab(ic, g)
@@ -791,7 +804,7 @@ OPTIONS = {
 
 
 ICONS = {
-    "v-carve": v_carve, "profile": profile, "pocket": pocket_icon, "drilling": drilling,
+    "v-carve": v_carve, "profile": profile, "profile-tabs": profile_tabs, "pocket": pocket_icon, "drilling": drilling,
     "chamfer": chamfer, "v-carve-inlay": inlay, "quick-engrave": quick_engrave, "fluting": fluting,
     "prism": prism, "thread-milling": thread_milling, "3d-roughing": roughing_3d,
     "3d-finishing": finishing_3d, "photo-v-carve": photo_v_carve, "toolpaths": toolpaths,

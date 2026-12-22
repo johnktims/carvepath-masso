@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Profile Tabs</title>
+  <path d="M6 10L28 10L28 54L6 54Z" fill="#e2e8ef"/>
+  <path d="M6 10L28 10L28 54L6 54Z" fill="none" stroke="#236ead" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M36 10L58 10L58 54L36 54Z" fill="#e2e8ef"/>
+  <path d="M36 10L58 10L58 54L36 54Z" fill="none" stroke="#236ead" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M2 32L62 32" fill="none" stroke="#34465b" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M6 26L6 38" fill="none" stroke="#328bd3" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M28 26L28 38" fill="none" stroke="#328bd3" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M36 26L36 38" fill="none" stroke="#328bd3" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M58 26L58 38" fill="none" stroke="#328bd3" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

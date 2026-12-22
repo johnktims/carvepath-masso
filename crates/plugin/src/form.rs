@@ -358,6 +358,7 @@ pub fn toolpath_kind_from_form(t: &Toolpath, p: &Value, detail: f64) -> Result<K
                 tab_avoid_corners: flag(p, "tab_avoid_corners", false),
                 tab_length: num(p, "tab_length", d.tab_length)?,
                 tab_thickness: num(p, "tab_thickness", d.tab_thickness)?,
+                placed_tabs: crate::tabs::kept(p)?,
                 final_pass: num(p, "final_pass", d.final_pass)?,
                 step: d.step,
             })

@@ -1,0 +1,365 @@
+//! Tabs placed one by one on a Profile, and by a line drawn across the parts.
+
+use carvepath_engine::job::*;
+use carvepath_engine::ops::*;
+use carvepath_engine::placed_tabs::*;
+use carvepath_engine::setup::Setup;
+use carvepath_engine::{P2, Region, Sketch, parse_sketch};
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<P2> {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+}
+fn part(outer: Vec<P2>) -> Region {
+    Region { outer, holes: vec![] }
+}
+fn circle(c: P2, r: f64) -> Vec<P2> {
+    let n = ((std::f64::consts::TAU * r) / 0.15).ceil() as usize;
+    (0..n).map(|i| std::f64::consts::TAU * i as f64 / n as f64).map(|t| [c[0] + r * t.cos(), c[1] + r * t.sin()]).collect()
+}
+/// Two 40 x 30 parts side by side, 20 mm apart.
+fn two() -> Vec<Region> {
+    vec![part(rect(0.0, 0.0, 40.0, 30.0)), part(rect(60.0, 0.0, 100.0, 30.0))]
+}
+fn cross(r: &[Region], a: P2, b: P2) -> Vec<P2> {
+    crossings(r, a, b).points
+}
+fn near(a: &[P2], b: &[P2]) {
+    assert_eq!(a.len(), b.len(), "{a:?} for {b:?}");
+    for (p, q) in a.iter().zip(b) {
+        assert!((p[0] - q[0]).hypot(p[1] - q[1]) < 1e-3, "{a:?} for {b:?}");
+    }
+}
+fn params() -> ProfileParams {
+    ProfileParams {
+        tool: Tool { kind: ToolKind::EndMill, diameter: 6.0, pass_depth: 2.5, ..Tool::default() },
+        depth: 10.0,
+        tab_length: 8.0,
+        tab_thickness: 3.0,
+        // Once round each pass, so its tabs can be counted.
+        ramp_angle_deg: 0.0,
+        ..ProfileParams::default()
+    }
+}
+
+/// The lowest the tool goes with any of its flat end over `q`, in the whole toolpath.
+fn floor_at(op: &Operation, q: P2) -> f64 {
+    let r = op.tool.diameter / 2.0 - 1e-6;
+    let mut low = 0.0_f64;
+    for pass in &op.passes {
+        for w in pass.moves.windows(2) {
+            let (a, b) = (w[0].to, w[1].to);
+            let n = ((a[0] - b[0]).hypot(a[1] - b[1]) / 0.05).ceil().max(1.0) as usize;
+            for i in 0..=n {
+                let t = i as f64 / n as f64;
+                let p: [f64; 3] = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
+                if (p[0] - q[0]).hypot(p[1] - q[1]) < r {
+                    low = low.min(p[2]);
+                }
+            }
+        }
+    }
+    low
+}
+
+// -------------------------------------------------------------- crossings ----
+
+#[test]
+fn a_line_through_two_parts_crosses_four_edges_level_with_each_other() {
+    near(&cross(&two(), [-10.0, 15.0], [110.0, 15.0]), &[[0.0, 15.0], [40.0, 15.0], [60.0, 15.0], [100.0, 15.0]]);
+    // Drawn the other way: the same places.
+    near(&cross(&two(), [110.0, 15.0], [-10.0, 15.0]), &[[100.0, 15.0], [60.0, 15.0], [40.0, 15.0], [0.0, 15.0]]);
+    // Only as far as it is drawn.
+    near(&cross(&two(), [20.0, 15.0], [50.0, 15.0]), &[[40.0, 15.0]]);
+    assert!(cross(&two(), [5.0, 15.0], [35.0, 15.0]).is_empty(), "inside a part");
+    // Ends snapped onto edges reach them.
+    near(&cross(&two(), [0.0, 15.0], [40.0, 15.0]), &[[0.0, 15.0], [40.0, 15.0]]);
+    assert!(cross(&two(), [7.0, 7.0], [7.0, 7.0]).is_empty(), "no length");
+}
+
+#[test]
+fn every_crossing_of_one_contour_counts_holes_too() {
+    // A U: up one leg, across the gap, up the other.
+    let u = part(vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [40.0, 40.0], [40.0, 10.0], [20.0, 10.0], [20.0, 40.0], [0.0, 40.0]]);
+    near(&cross(&[u], [-5.0, 25.0], [65.0, 25.0]), &[[0.0, 25.0], [20.0, 25.0], [40.0, 25.0], [60.0, 25.0]]);
+    let washer = Region { outer: circle([0.0, 0.0], 30.0), holes: vec![circle([0.0, 0.0], 10.0)] };
+    near(&cross(&[washer], [-40.0, 0.0], [40.0, 0.0]), &[[-30.0, 0.0], [-10.0, 0.0], [10.0, 0.0], [30.0, 0.0]]);
+}
+
+#[test]
+fn touching_is_no_crossing_and_a_corner_is_one() {
+    let c = part(circle([0.0, 0.0], 20.0));
+    for y in [20.0, -20.0, 20.0 + 1e-9, 20.0 - 1e-9] {
+        assert!(cross(std::slice::from_ref(&c), [-30.0, y], [30.0, y]).is_empty(), "tangent at {y}");
+    }
+    let r = [part(rect(0.0, 0.0, 40.0, 40.0))];
+    // Touching one corner from outside.
+    assert!(cross(&r, [-10.0, 10.0], [10.0, -10.0]).is_empty());
+    // Through two corners: once each, though each belongs to two edges.
+    near(&cross(&r, [-10.0, -10.0], [50.0, 50.0]), &[[0.0, 0.0], [40.0, 40.0]]);
+    // Along an edge: nothing to cross, and said so.
+    let along = crossings(&r, [-10.0, 0.0], [50.0, 0.0]);
+    assert_eq!((along.points.len(), along.along), (0, 1));
+    // Along part of a stepped outline that it does leave on the other side: no tab on the stretch.
+    let step = [part(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 20.0], [20.0, 20.0], [20.0, 40.0], [0.0, 40.0]])];
+    let along = crossings(&step, [-10.0, 20.0], [50.0, 20.0]);
+    near(&along.points, &[[0.0, 20.0]]);
+    assert_eq!(along.along, 1);
+    // Beyond the end of the drawn line.
+    assert_eq!(crossings(&r, [-10.0, 0.0], [-5.0, 0.0]).along, 0);
+}
+
+#[test]
+fn an_edge_two_parts_share_is_crossed_once() {
+    let r = [part(rect(0.0, 0.0, 20.0, 20.0)), part(rect(20.0, 0.0, 40.0, 20.0))];
+    near(&cross(&r, [-5.0, 10.0], [45.0, 10.0]), &[[0.0, 10.0], [20.0, 10.0], [40.0, 10.0]]);
+}
+
+// ---------------------------------------------------------------- the cut ----
+
+#[test]
+fn placed_tabs_hold_full_thickness_where_the_line_crossed_and_nowhere_else() {
+    let hole = vec![Region { outer: rect(0.0, 0.0, 60.0, 50.0), holes: vec![] }];
+    for (regions, side) in [(two(), Side::Outside), (hole, Side::Inside), (two(), Side::On)] {
+        let placed = cross(&regions, [-10.0, 15.0], [110.0, 15.0]);
+        for shape in [TabShape::Flat, TabShape::Ramped] {
+            for (final_pass, allowance) in [(0.0, 0.0), (0.0, 0.4), (0.6, 0.0)] {
+                if side == Side::On && (final_pass > 0.0 || allowance > 0.0) {
+                    continue;
+                }
+                for (direction, ramp_angle_deg) in [(Direction::Climb, 0.0), (Direction::Climb, 3.0), (Direction::Conventional, 0.0)] {
+                    let p = ProfileParams {
+                        ramp_angle_deg,
+                        side,
+                        tab_shape: shape,
+                        final_pass,
+                        allowance,
+                        direction,
+                        placed_tabs: placed.clone(),
+                        ..params()
+                    };
+                    let what = format!("{side:?} {shape:?} {final_pass} {allowance} {direction:?} {ramp_angle_deg}");
+                    let op = profile(&regions, &p).unwrap();
+                    assert!(op.warnings.is_empty(), "{what}: {:?}", op.warnings);
+                    assert!((op.deepest() - 10.0).abs() < 1e-9, "{what}");
+                    let spots = tab_spots(&regions, &p);
+                    for s in &spots {
+                        assert_eq!(s.centres.len(), 1);
+                        let c = s.centres[0].at;
+                        // Straight out from the crossing by the cutter's compensation, level with it.
+                        let d = if side == Side::On { 0.0 } else { 3.0 + allowance };
+                        assert!((c[1] - 15.0).abs() < 1e-6, "{what}: {c:?}");
+                        assert!(((c[0] - s.at[0]).abs() - d).abs() < 1e-6, "{what}: {c:?} from {:?}", s.at);
+                        // The tab's whole length keeps its thickness, across the cut.
+                        for dy in [-3.95, -2.0, 0.0, 2.0, 3.95] {
+                            for dx in [-2.5, 0.0, 2.5] {
+                                let z = floor_at(&op, [c[0] + dx, c[1] + dy]);
+                                assert!(z >= -7.0 - 1e-6, "{what}: cut to {z} in the tab at {c:?}");
+                            }
+                        }
+                        // Past it (and a ramped tab's ramps) the cut goes through.
+                        let past = 4.0 + if shape == TabShape::Ramped { 2.0 * 10.0 } else { 0.1 };
+                        if past < 15.0 {
+                            assert!(floor_at(&op, [c[0], c[1] + past]) < -9.9, "{what}: beside the tab");
+                        }
+                    }
+                    if ramp_angle_deg == 0.0 {
+                        assert_eq!(held(op.passes.last().unwrap(), -7.0), 2, "{what}: tabs on the last loop");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// How many separate stretches of a pass run level at `top`.
+fn held(p: &Pass, top: f64) -> usize {
+    let on: Vec<bool> = p.moves.windows(2).filter(|w| w[0].to[..2] != w[1].to[..2]).map(|w| w.iter().all(|m| (m.to[2] - top).abs() < 1e-9)).collect();
+    let runs = (0..on.len()).filter(|&i| on[i] && (i == 0 || !on[i - 1])).count();
+    // A tab over the loop's start is at both ends of the pass.
+    runs - usize::from(runs > 1 && on[0] && on[on.len() - 1])
+}
+
+#[test]
+fn a_part_away_from_the_line_gets_no_tab() {
+    let r = two();
+    let p = ProfileParams { placed_tabs: cross(&r[..1], [-10.0, 15.0], [110.0, 15.0]), ..params() };
+    let spots = tab_spots(&r, &p);
+    assert!(spots.iter().all(|s| s.centres.len() == 1 && s.centres[0].shape == 0), "{spots:?}");
+    let op = profile(&r, &p).unwrap();
+    assert_eq!(held(op.passes.last().unwrap(), -7.0), 0, "the second part's last pass");
+}
+
+#[test]
+fn placed_tabs_join_the_automatic_ones_and_none_changes_nothing() {
+    let r = two();
+    for auto in [ProfileParams { tabs: 2, ..params() }, ProfileParams { tab_spacing: 60.0, tab_avoid_corners: true, ..params() }] {
+        let before = profile(&r, &auto).unwrap();
+        let more = profile(&r, &ProfileParams { placed_tabs: vec![[40.0, 25.0]], ..auto.clone() }).unwrap();
+        let first = before.passes.len() / 2 - 1;
+        assert_eq!(held(&more.passes[first], -7.0), held(&before.passes[first], -7.0) + 1);
+        assert_eq!(
+            before.passes.last().unwrap().moves.iter().map(|m| m.to).collect::<Vec<_>>(),
+            more.passes.last().unwrap().moves.iter().map(|m| m.to).collect::<Vec<_>>(),
+            "the other part is cut as before"
+        );
+        // Saved without placed tabs, the settings read as they always did.
+        assert!(serde_json::to_value(&auto).unwrap().get("placed_tabs").is_none());
+        // Turned into placed ones, they hold in the same places.
+        let placed = automatic_tabs(&r, &auto);
+        let turned = ProfileParams { tabs: 0, tab_spacing: 0.0, placed_tabs: placed, ..auto.clone() };
+        let turned = profile(&r, &turned).unwrap();
+        assert_eq!(held(turned.passes.last().unwrap(), -7.0), held(before.passes.last().unwrap(), -7.0));
+    }
+}
+
+#[test]
+fn a_corner_keeps_its_tab_on_every_pass() {
+    // At a corner the cutter goes round (outside), and one it can't get into (inside, with the
+    // passes down meeting further out than the final one).
+    for side in [Side::Outside, Side::Inside] {
+        for final_pass in [0.0, 1.0] {
+            let p = ProfileParams { side, final_pass, placed_tabs: vec![[0.0, 0.0]], ..params() };
+            let op = profile(&two()[..1], &p).unwrap();
+            assert!(op.warnings.is_empty(), "{side:?} {final_pass}: {:?}", op.warnings);
+            let c = tab_spots(&two()[..1], &p)[0].centres[0].at;
+            assert!((c[0] - c[1]).abs() < 1e-3, "{side:?}: on the diagonal, {c:?}");
+            for pass in op.passes.iter().filter(|p| p.moves.iter().any(|m| m.to[2] < -7.1)) {
+                assert_eq!(held(pass, -7.0), 1, "{side:?} {final_pass}");
+            }
+            assert!(floor_at(&op, c) >= -7.0 - 1e-6, "{side:?} {final_pass}: cut through at {c:?}");
+        }
+    }
+}
+
+// --------------------------------------------------------------- troubles ----
+
+fn trouble(r: &[Region], p: &ProfileParams) -> Vec<Option<Trouble>> {
+    tab_spots(r, p).into_iter().map(|s| s.trouble).collect()
+}
+
+#[test]
+fn tabs_that_cannot_be_cut_as_asked_are_named() {
+    let with = |p: ProfileParams, at: Vec<P2>| ProfileParams { placed_tabs: at, ..p };
+    // Inside, right beside a corner: the cutter stops 3 mm from both walls.
+    let inside = ProfileParams { side: Side::Inside, ..params() };
+    let r = two();
+    let p = with(inside.clone(), vec![[1.0, 0.0], [20.0, 0.0]]);
+    let t = trouble(&r, &p);
+    assert!(matches!(t[0], Some(Trouble::Moved(d)) if (d - 2.0).abs() < 1e-3), "{t:?}");
+    assert_eq!(t[1], None);
+    assert_eq!(profile(&r, &p).unwrap().warnings, ["placed tab 1 is made up to 2.0 mm from where it is placed, the nearest the cutter comes"]);
+    // In a slot too narrow for the cutter, and in a shape it does not fit in at all.
+    let keyhole = [part(vec![[0.0, 0.0], [40.0, 0.0], [40.0, 13.0], [70.0, 13.0], [70.0, 17.0], [40.0, 17.0], [40.0, 30.0], [0.0, 30.0]])];
+    let p = with(inside.clone(), vec![[60.0, 13.0]]);
+    assert_eq!(trouble(&keyhole, &p), [Some(Trouble::OutOfReach)]);
+    assert!(profile(&keyhole, &p).unwrap().warnings[0].contains("the cutter does not come near enough"));
+    assert_eq!(trouble(&[part(rect(0.0, 0.0, 5.0, 5.0))], &with(inside.clone(), vec![[2.0, 0.0]])), [Some(Trouble::OutOfReach)]);
+    // Longer than the whole cut.
+    assert_eq!(trouble(&[part(rect(0.0, 0.0, 8.0, 8.0))], &with(inside, vec![[4.0, 0.0]])), [Some(Trouble::WholeLoop)]);
+    // Closer than their length.
+    assert_eq!(trouble(&r, &with(params(), vec![[10.0, 0.0], [15.0, 0.0]])), [Some(Trouble::Joined); 2]);
+    // Into an automatic tab.
+    let auto = automatic_tabs(&r[..1], &ProfileParams { tabs: 1, ..params() });
+    assert_eq!(trouble(&r, &with(ProfileParams { tabs: 1, ..params() }, auto)), [Some(Trouble::Joined)]);
+}
+
+#[test]
+fn a_tab_another_parts_cut_runs_through_is_named_and_aligned_ones_are_not() {
+    // Two parts 8 mm apart with a 6 mm cutter: their cuts overlap.
+    let r = [part(rect(0.0, 0.0, 40.0, 30.0)), part(rect(48.0, 0.0, 88.0, 30.0))];
+    let one = ProfileParams { placed_tabs: vec![[40.0, 15.0]], ..params() };
+    assert_eq!(trouble(&r, &one), [Some(Trouble::CutAway)]);
+    let c = tab_spots(&r, &one)[0].centres[0].at;
+    assert!(floor_at(&profile(&r, &one).unwrap(), [c[0] + 2.9, c[1]]) < -9.9, "it really is cut");
+    // The line gives both a tab, level: neither cuts the other's.
+    for gap in [6.0, 8.0, 11.0] {
+        let r = [part(rect(0.0, 0.0, 40.0, 30.0)), part(rect(40.0 + gap, 0.0, 90.0, 30.0))];
+        let p = ProfileParams { placed_tabs: cross(&r, [-10.0, 15.0], [110.0, 15.0]), ..params() };
+        assert_eq!(trouble(&r, &p), [None; 4], "{gap} mm apart");
+        let op = profile(&r, &p).unwrap();
+        for s in tab_spots(&r, &p) {
+            assert!(floor_at(&op, s.centres[0].at) >= -7.0 - 1e-6);
+        }
+    }
+    // On the line, a shared edge is cut twice and held both times.
+    let shared = [part(rect(0.0, 0.0, 40.0, 30.0)), part(rect(40.0, 0.0, 80.0, 30.0))];
+    let p = ProfileParams { side: Side::On, placed_tabs: cross(&shared, [-10.0, 15.0], [110.0, 15.0]), ..params() };
+    let spots = tab_spots(&shared, &p);
+    assert_eq!(spots.iter().map(|s| (s.centres.len(), s.trouble)).collect::<Vec<_>>(), [(1, None), (2, None), (1, None)]);
+    assert!(floor_at(&profile(&shared, &p).unwrap(), [40.0, 15.0]) >= -7.0 - 1e-6);
+}
+
+// -------------------------------------------------------- kept in a design ----
+
+fn sketch(w: f64) -> Sketch {
+    let s = serde_json::json!({"name": "S", "curves": [
+        {"id": "a", "type": "line", "start_at": [0.0, 0.0], "end_at": [w, 0.0]},
+        {"id": "b", "type": "line", "start_at": [w, 0.0], "end_at": [w, 30.0]},
+        {"id": "c", "type": "line", "start_at": [w, 30.0], "end_at": [0.0, 30.0]},
+        {"id": "d", "type": "line", "start_at": [0.0, 30.0], "end_at": [0.0, 0.0]}],
+        "profiles": [{"index": 0, "curves": ["a", "b", "c", "d"], "holes": []}]});
+    parse_sketch(&s.to_string()).unwrap()
+}
+fn def(p: ProfileParams, start_depth: f64) -> ToolpathDef {
+    ToolpathDef {
+        name: "Cut".into(),
+        sketch: "S".into(),
+        profiles: vec![0],
+        follow: None,
+        picked_from: None,
+        curves: vec![],
+        drawn: Some(false),
+        form: None,
+        start_depth,
+        kind: Kind::Profile(p),
+    }
+}
+
+#[test]
+fn a_changed_shape_refuses_its_stale_tabs_by_number() {
+    let d = def(ProfileParams { placed_tabs: vec![[0.0, 15.0], [40.0, 15.0], [20.0, 0.0]], ..params() }, 0.0);
+    assert!(compute(&d, &sketch(40.0)).is_ok());
+    let e = compute(&d, &sketch(45.0)).unwrap_err().0;
+    assert!(e.contains("placed tab 2 of 3 is no longer on the outline") && e.contains("Profile Tabs"), "{e}");
+    let regions = cut_shapes(&d, &sketch(45.0)).unwrap();
+    assert_eq!([[0.0, 15.0], [40.0, 15.0]].map(|q| on_outline(&regions, q)), [true, false]);
+}
+
+#[test]
+fn placed_tabs_are_saved_so_that_an_older_build_refuses_them() {
+    let p = ProfileParams { placed_tabs: vec![[0.0, 15.0]], ..params() };
+    for start in [0.0, 2.0] {
+        let mut job = Job::default();
+        job.upsert(def(p.clone(), start));
+        let saved = job.metadata_value(&Setup::default());
+        // Not a list, nor the start depth an earlier build knows.
+        let inner = &saved["toolpaths"][PLACED_TABS_TAG];
+        assert_eq!(saved["toolpaths"].as_object().unwrap().len(), 1);
+        assert_eq!(inner.is_array(), start == 0.0, "{saved}");
+        let meta = serde_json::json!({ METADATA_KEY: saved });
+        let (read, _) = Job::from_metadata(&meta).unwrap();
+        let Kind::Profile(back) = &read.toolpaths[0].kind else { panic!() };
+        assert_eq!((&back.placed_tabs, read.toolpaths[0].start_depth), (&p.placed_tabs, start));
+    }
+    // Without any, the list is saved as before.
+    let mut job = Job::default();
+    job.upsert(def(params(), 0.0));
+    assert!(job.metadata_value(&Setup::default())["toolpaths"].is_array());
+}
+
+#[test]
+fn a_wrapped_job_keeps_its_axis_tag_inside() {
+    use carvepath_engine::setup::{self, Dialect, MachineSetup, WrapAxis, dropped_wrap};
+    let m = MachineSetup { dialect: Dialect::Masso, return_home: false, wrap_diameter: Some(50.8), wrap_axis: WrapAxis::Y, ..Default::default() };
+    let st = Setup { machine: Some(m), ..Default::default() };
+    let mut job = Job::default();
+    job.upsert(def(ProfileParams { placed_tabs: vec![[0.0, 15.0]], ..params() }, 0.0));
+    let saved = job.metadata_value(&st);
+    assert!(saved["toolpaths"][PLACED_TABS_TAG][rotary_tag(WrapAxis::Y)].is_array(), "{saved}");
+    let meta = |s: &Setup| serde_json::json!({ METADATA_KEY: saved, setup::METADATA_KEY: s });
+    assert_eq!(Job::from_metadata(&meta(&st)).unwrap().0.toolpaths.len(), 1);
+    // The cylinder dropped: refused, with the way to restore it.
+    let flat = Setup { machine: Some(MachineSetup { wrap_diameter: None, wrap_axis: WrapAxis::X, ..m }), ..st.clone() };
+    assert!(setup::stored(&meta(&flat)).is_err());
+    assert_eq!(dropped_wrap(&meta(&flat)).map(|d| d.0), Some(WrapAxis::Y));
+}

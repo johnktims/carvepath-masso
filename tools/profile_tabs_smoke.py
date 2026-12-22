@@ -1,0 +1,317 @@
+"""Offline SolidCraft witness: Profile Tabs puts a tab wherever a line crosses the parts, and the
+drawing in the design and the exported G-code hold up the same tabs.
+
+Runs the packages in dist/ through solidcraft-cli: inside, outside and on-the-line cuts, several
+passes with and without a final pass, flat and ramped tabs, one contour crossed four times, a line
+drawn again, single tabs added, moved and deleted, save, reopen and redraw, and a part changed
+under its tabs.
+
+Build with `tools/package.sh`. With --baseline-dist (dist/ of exact main) it also checks that a
+design with automatic tabs exports byte for byte as main's, and that main's exporter refuses a
+design with placed tabs instead of cutting it without them.
+"""
+import argparse
+import itertools
+import json
+import math
+import os
+import pathlib
+import re
+import subprocess
+import tempfile
+import zipfile
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--baseline-dist", type=pathlib.Path, help="dist/ of exact main")
+args = parser.parse_args()
+root = pathlib.Path(__file__).resolve().parents[1]
+cli = os.environ.get("CLI", "solidcraft-cli")
+TOP, DEPTH, THICK, LENGTH, TOOL = 0.0, 18.5, 1.5, 6.0, 6.35
+
+
+class Host:
+    def __init__(self, dist, folder):
+        self.dir = folder
+        for name in ("plugins", "library", "images", "data", "config"):
+            (folder / name).mkdir(parents=True)
+        self.env = os.environ | dict(HOME=str(folder), XDG_DATA_HOME=str(folder / "data"), XDG_CONFIG_HOME=str(folder / "config"))
+        self.base = [cli, "--plugins-dir", str(folder / "plugins"), "--keep-plugin-approvals"]
+        self.approvals = {}
+        for name in ("carvepath", "carvepath-exporter"):
+            archive = str((dist / f"{name}.zip").resolve())
+            review = self.exec("plugin.install", path=archive, dry_run=True)
+            self.approvals[name] = review["approval"]
+            params = dict(path=archive, approval=review["approval"], archive=review["archive"], replace=True)
+            if name == "carvepath":
+                params["approve"] = {"folders": [
+                    {"name": "images", "path": str(folder / "images"), "read": True, "write": False},
+                    {"name": "library", "path": str(folder / "library"), "read": True, "write": True}]}
+            assert self.exec("plugin.install", **params)["installed"]
+
+    def exec(self, name, /, **params):
+        return json.loads(subprocess.check_output(self.base + ["exec", name, json.dumps(params)], text=True, env=self.env))
+
+    def step(self, name, /, preview=False, **params):
+        if not name.startswith("carvepath."):
+            return {"command": name, "params": params}
+        run = dict(path=str(self.dir / "plugins/carvepath"), entry=name.split(".")[1], approval=self.approvals["carvepath"], params=params)
+        return {"command": "plugin.run", "params": run | ({"preview": True} if preview else {})}
+
+    def run(self, steps, src=None, save=None, fails=None):
+        """The steps' results; with `fails`, the message the last step is refused with."""
+        recipe = self.dir / "recipe.json"
+        recipe.write_text(json.dumps({"commands": steps}))
+        cmd = self.base + ["run", str(recipe), "--results"]
+        cmd += ["--in", str(src)] if src else []
+        cmd += ["--save", str(save)] if save else []
+        result = subprocess.run(cmd, capture_output=True, text=True, env=self.env)
+        if fails is not None:
+            assert result.returncode != 0 and re.search(fails, result.stderr), (fails, result.stderr[-1500:])
+            assert f"step {len(steps)} " in result.stderr or f"step {len(steps) - 1} " in result.stderr, result.stderr[-500:]
+            return result.stderr
+        assert result.returncode == 0, result.stdout[-1500:] + result.stderr[-1500:]
+        out = json.loads(result.stdout)
+        out = out["results"] if isinstance(out, dict) else out
+        return [r.get("result", r) for r in out]
+
+    def export(self, name="out"):
+        return self.step("file.export", path=str(self.dir / f"{name}.zip"), format="carvepath-exporter.gcode", overwrite=True)
+
+    def program(self, name="out"):
+        with zipfile.ZipFile(self.dir / f"{name}.zip") as archive:
+            (entry,) = archive.namelist()
+            return archive.read(entry).decode()
+
+
+def split(a, b, step=0.1):
+    n = max(1, math.ceil(math.dist(a, b) / step))
+    return [tuple(p + (q - p) * i / n for p, q in zip(a, b)) for i in range(n + 1)]
+
+
+def cut_by(code):
+    """Points along every cutting move of a program."""
+    at, out = [0.0, 0.0, 0.0], []
+    for line in code.splitlines():
+        m = re.match(r"G([0123])\b", line)
+        if not m:
+            continue
+        word = {k: float(v) for k, v in re.findall(r"([XYZIJ])(-?\d+\.\d+)", line)}
+        to = [word.get(k, v) for k, v in zip("XYZ", at)]
+        if m[1] == "1":
+            out += split(at, to)
+        elif m[1] in "23":
+            c = (at[0] + word["I"], at[1] + word["J"])
+            r, a, b = math.dist(c, at[:2]), math.atan2(at[1] - c[1], at[0] - c[0]), math.atan2(to[1] - c[1], to[0] - c[0])
+            turn = (b - a) % math.tau if m[1] == "3" else -((a - b) % math.tau)
+            turn = turn or (math.tau if m[1] == "3" else -math.tau)
+            n = max(2, math.ceil(abs(turn) * r / 0.1))
+            out += [(c[0] + r * math.cos(a + turn * i / n), c[1] + r * math.sin(a + turn * i / n), at[2] + (to[2] - at[2]) * i / n) for i in range(n + 1)]
+        at = to
+    return out
+
+
+def drawn(sketch):
+    out = []
+    for w in sketch["wires"]:
+        assert w.get("arc") is None
+        out += split(w["start"], w["end"])
+    return out
+
+
+def floor(points, at, reach=0.12):
+    """How deep the points go at `at`."""
+    near = [z for x, y, z in points if math.hypot(x - at[0], y - at[1]) <= reach]
+    assert near, f"nothing is cut at {at}"
+    return min(near)
+
+
+def held(points, at, along):
+    """The width kept up either side of a tab's centre, stepping along a straight edge, and its height."""
+    ends = []
+    for sign in (1, -1):
+        d = 0.0
+        while floor(points, (at[0] + sign * d * along[0], at[1] + sign * d * along[1])) > -DEPTH + 0.02:
+            d += 0.1
+            assert d < 30
+        ends.append(d)
+    return sum(ends), floor(points, at)
+
+
+def tabs_kept(host, design):
+    meta = host.run([host.step("document.inspect")], src=design)[0]["metadata"]["org.carvepath.job"]["toolpaths"]
+    (d,) = meta["placed_tabs"] if isinstance(meta, dict) else meta
+    return d.get("placed_tabs", [])
+
+
+with tempfile.TemporaryDirectory() as folder:
+    folder = pathlib.Path(folder)
+    new = Host(root / "dist", folder / "new")
+    count = itertools.count()
+
+    def sketch(host, name, *steps):
+        return [host.step("sketch.create", plane="XY", name=name), *steps, host.step("sketch.finish")]
+
+    def rect(host, a, b):
+        return host.step("sketch.rectangle.two_point", p0=a, p1=b)
+
+    def line(host, a, b, name="Line"):
+        return sketch(host, name, host.step("sketch.line", points=[a, b]))
+
+    def picks(name="Line", *ids):
+        return [dict(type="external_sketch_curve", sketch=name, id=i) for i in ids or ["l1"]]
+
+    def setup(host):
+        library = f"smoke{next(count)}"
+        return [
+            host.step("carvepath.tool-library", action="new", name=library),
+            host.step("carvepath.job-setup", units="mm", width="300", height="200", thickness="18", z_zero="surface", xy_datum="lower_left"),
+            host.step("carvepath.material-setup", post="masso", tool_change="m6", safe_z=5, plunge_gap=2, output_units="mm",
+                      spindle_start="wait", spindle_delay_s=2.5, return_home=True),
+        ]
+
+    def profile(host, count=2, sketch="Parts", **more):
+        form = dict(name="Cut", tool="T2", depth=DEPTH, side="outside", tabs=0, tab_length=LENGTH, tab_thickness=THICK)
+        return host.step("carvepath.profile", profiles=[dict(type="profile", sketch=sketch, index=i) for i in range(count)], **form | more)
+
+    def tabs(host, **params):
+        return host.step("carvepath.profile-tabs", **params)
+
+    two = lambda host: sketch(host, "Parts", rect(host, [20, 20], [80, 60]), rect(host, [100, 20], [160, 60]))
+    across = lambda host: line(host, [10, 40], [170, 40])
+    EDGES = [[20, 40], [80, 40], [100, 40], [160, 40]]
+
+    # ---- Two rectangles through their middles: four tabs in line, in the drawing and the program.
+    checked = 0
+    for side, final, shape, way in itertools.product(("outside", "inside", "on"), (0, 0.5), ("flat", "ramped"), ("climb", "conventional")):
+        if side == "on" and way == "conventional":
+            continue
+        out = new.run(setup(new) + two(new) + [profile(new, side=side, final_pass=final, tab_shape=shape, direction=way)] + across(new)
+                      + [tabs(new, line=picks()), new.step("sketch.inspect", sketch="Cut toolpath"), new.step("document.inspect"), new.export()])
+        reply, drawing, doc = out[-4:-1]
+        off = {"outside": TOOL / 2, "inside": -TOOL / 2, "on": 0}[side]
+        assert [t["at"] for t in reply["tabs"]] == EDGES and not any(t["warning"] for t in reply["tabs"]), reply
+        # The cutter's centre keeps its distance from each edge.
+        want = [[20 - off, 40], [80 + off, 40], [100 - off, 40], [160 + off, 40]]
+        got = [t["cut_at"] for t in reply["tabs"]]
+        assert all(len(g) == 1 and math.dist(g[0], w) < 1e-3 for g, w in zip(got, want)), (got, want)
+        assert "Line" not in [s["name"] for s in doc["sketches"]], "the line is gone"
+        program, picture = cut_by(new.program()), drawn(drawing)
+        for (at,) in got:
+            a, b = held(program, at, (0, 1)), held(picture, at, (0, 1))
+            assert abs(a[0] - b[0]) < 0.25 and abs(a[1] - b[1]) < 1e-3, f"{side} {final} {shape}: program {a}, drawing {b}"
+            assert abs(a[1] + DEPTH - THICK) < 1e-3, f"{side} {final} {shape}: held at {a[1]}"
+            level = LENGTH + TOOL
+            assert abs(a[0] - level) < 0.5 if shape == "flat" else level < a[0] < 30, f"{side} {final} {shape}: {a[0]} mm wide"
+            checked += 1
+        # Nothing else is held up.
+        for x in (30, 70, 110, 150):
+            for y in (20 - off, 60 + off):
+                assert floor(program, (x, y)) == floor(picture, (x, y)) == -DEPTH, (side, final, shape, x, y)
+    print(f"two rectangles, four tabs in line: {checked} tabs at the same place, height and width in drawing and program")
+
+    # ---- One contour crossed four times; shapes not cut, touches and corners make no tab.
+    comb = [[20, 20], [140, 20], [140, 80], [100, 80], [100, 40], [60, 40], [60, 80], [20, 80]]
+    base = setup(new) + sketch(new, "Parts", new.step("sketch.line", closed=True, points=comb), rect(new, [160, 20], [200, 80]))
+    design = folder / "comb.sc"
+    new.run(base + [profile(new, count=1)], save=design)
+    cross = lambda a, b: new.run(line(new, a, b) + [tabs(new, line=picks())], src=design)[-1]
+    reply = cross([10, 60], [210, 60])
+    assert [t["at"] for t in reply["tabs"]] == [[20, 60], [60, 60], [100, 60], [140, 60]], reply
+    # The line touches the inside corner at 60,40 without leaving the part there.
+    corner = cross([30, 70], [90, 10])
+    assert [t["at"] for t in corner["tabs"]] == [[80, 20]], corner
+    for a, b in ([[10, 80], [150, 80]], [[150, 60], [210, 60]], [[10, 10], [150, 10]]):
+        new.run(line(new, a, b) + [tabs(new, line=picks())], src=design, fails="no tab to add")
+    print("one contour crossed four times: four tabs; along an edge, over a shape not cut, past everything: none")
+
+    # ---- The preview marks the tabs, and says nothing is wrong before a line is picked.
+    design = folder / "two.sc"
+    new.run(setup(new) + two(new) + [profile(new)] + across(new), save=design)
+    ask = lambda **p: new.run([new.step("carvepath.profile-tabs", preview=True, **p), new.step("document.inspect")], src=design)
+    assert ask()[1]["bodies"] == []
+    reply, doc = ask(line=picks())
+    assert len(reply["tabs"]) == 4 and len(doc["bodies"]) == 4, doc["bodies"]
+    assert "Line" in [s["name"] for s in doc["sketches"]]
+    # Each block fills the cut beside its part, from the bottom up: SolidCraft paints bodies only.
+    out = new.run([new.step("carvepath.profile-tabs", preview=True, line=picks()), new.step("inspect.measure")], src=design)[1]
+    boxes = sorted(b["bbox"]["min"] + b["bbox"]["max"] for b in out["bodies"])
+    for box, (x0, x1) in zip(boxes, ((20 - TOOL, 20), (80, 80 + TOOL), (100 - TOOL, 100), (160, 160 + TOOL)), strict=True):
+        assert math.dist(box, (x0, 37, -DEPTH, x1, 43, THICK - DEPTH)) < 1e-3, box
+    new.run([tabs(new)], src=design, fails="pick a sketch line")
+
+    # ---- Again along the same line, then one by one; one undo step takes all four back.
+    out = new.run([tabs(new, line=picks(), delete_line=False), new.step("edit.undo"), new.step("document.inspect")], src=design)
+    assert isinstance(out[-1]["metadata"]["org.carvepath.job"]["toolpaths"], list), "one undo step"
+    new.run([tabs(new, line=picks(), delete_line=False), tabs(new, line=picks())], src=design, fails="already had a tab")
+    placed = folder / "placed.sc"
+    new.run([tabs(new, line=picks())], src=design, save=placed)
+    assert tabs_kept(new, placed) == EDGES
+    out = new.run([tabs(new, action="add", x=50, y=61), tabs(new, action="move", tab="2", x=80, y=30), tabs(new, action="delete", tab="1"),
+                   new.export("edited")], src=placed, save=folder / "edited.sc")
+    assert tabs_kept(new, folder / "edited.sc") == [[80, 30], [100, 40], [160, 40], [50, 60]]
+    program = cut_by(new.program("edited"))
+    assert floor(program, (16.825, 40)) == -DEPTH and floor(program, (83.175, 30)) == floor(program, (50, 63.175)) == -DEPTH + THICK
+    # X and Y are in the job's units, as in every form.
+    new.run([new.step("carvepath.job-setup", units="in"), tabs(new, action="add", x=2, y=2.4)], src=placed, save=folder / "inch.sc")
+    assert tabs_kept(new, folder / "inch.sc")[-1] == [50.8, 60]
+    print("added, moved and deleted one by one; a line drawn again adds nothing")
+
+    # ---- Saved, reopened, redrawn and edited in the Profile's own form: the tabs stay.
+    new.run([new.export("saved")], src=placed)
+    new.run([new.step("carvepath.toolpath-redraw-changed"), new.export("redrawn")], src=placed)
+    assert new.program("saved") == new.program("redrawn")
+    doc = new.run([new.step("document.inspect")], src=placed)[0]
+    form = doc["metadata"]["org.carvepath.job"]["toolpaths"]["placed_tabs"][0]["form"]["params"]
+    edit = lambda **more: new.step("carvepath.profile", **form | more)
+    new.run([edit(depth=12, tab_thickness=2), new.export("shallow")], src=placed, save=folder / "shallow.sc")
+    assert tabs_kept(new, folder / "shallow.sc") == EDGES
+    assert floor(cut_by(new.program("shallow")), (16.825, 40)) == -10
+    new.run([edit(keep_placed_tabs=False)], src=placed, save=folder / "dropped.sc")
+    assert tabs_kept(new, folder / "dropped.sc") == []
+
+    # ---- A part moved from under its tabs: refused until they are moved or deleted.
+    moved = folder / "moved.sc"
+    new.run([new.step("sketch.move", sketch="Parts", entities=["l5", "l6", "l7", "l8"], translate=[0, 60])], src=placed, save=moved)
+    new.run([new.export("stale")], src=moved, fails="placed tab.* no longer on the outline")
+    out = new.run([new.step("carvepath.toolpath-redraw-changed"), new.step("document.inspect")], src=moved)
+    assert "no longer on the outline" in json.dumps(out[0]), out[0]
+    # Crossed out in the preview, two blocks and two crosses; put right one at a time.
+    out = new.run([new.step("carvepath.profile-tabs", preview=True), new.step("inspect.measure")], src=moved)
+    assert sorted(round(b["bbox"]["max"][2] - b["bbox"]["min"][2], 6) for b in out[1]["bodies"]) == [THICK, THICK, 4 * THICK, 4 * THICK]
+    half = folder / "half.sc"
+    out = new.run([tabs(new, action="move", tab="3", x=100, y=100)], src=moved, save=half)
+    assert "placed tab 4 still off" in out[0]["note"], out
+    new.run([new.export("stale")], src=half, fails="placed tab 4 of 4 is no longer on the outline")
+    out = new.run([tabs(new, action="move", tab="4", x=160, y=100), new.export("fixed")], src=half)
+    program = cut_by(new.program("fixed"))
+    assert all(floor(program, at) == THICK - DEPTH for at in ((16.825, 40), (83.175, 40), (96.825, 100), (163.175, 100)))
+    out = new.run([new.step("carvepath.profile-tabs", preview=True, action="delete_stale")], src=moved)
+    assert [t["at"] for t in out[0]["tabs"]] == [[20, 40], [80, 40]]
+    out = new.run([tabs(new, action="delete_stale"), new.export("fresh")], src=moved)
+    assert floor(cut_by(new.program("fresh")), (16.825, 40)) == -DEPTH + THICK
+    print("save, reopen, redraw and Edit keep the tabs; a part moved from under them is refused until they are fixed")
+
+    # ---- Automatic tabs turned into placed ones cut the same.
+    auto = folder / "auto.sc"
+    new.run(setup(new) + two(new) + [profile(new, tabs=4), new.export("auto")], save=auto)
+    new.run([tabs(new, action="convert"), new.export("converted")], src=auto, save=folder / "converted.sc")
+    assert len(tabs_kept(new, folder / "converted.sc")) == 8
+    a, b = cut_by(new.program("auto")), cut_by(new.program("converted"))
+    assert abs(sum(1 for p in a if p[2] == -DEPTH + THICK) - sum(1 for p in b if p[2] == -DEPTH + THICK)) < 40
+    print("automatic tabs turned into eight placed ones")
+
+    if args.baseline_dist:
+        old = Host(args.baseline_dist, folder / "old")
+        for shape, how in itertools.product(("flat", "ramped"), (dict(tabs=3), dict(tab_placement="spacing", tab_spacing=40), dict(tabs=0))):
+            design = folder / f"main{next(count)}.sc"
+            old.run(setup(old) + two(old) + [profile(old, tab_shape=shape, final_pass=0.5, **how), old.export("main")], save=design)
+            new.run([new.export("upgraded")], src=design)
+            assert new.program("upgraded") == old.program("main"), (shape, how)
+            new.run([new.step("carvepath.toolpath-redraw-changed"), new.export("upgraded")], src=design, save=folder / "back.sc")
+            assert new.program("upgraded") == old.program("main"), (shape, how)
+            old.run([old.export("back")], src=folder / "back.sc")
+            assert old.program("back") == old.program("main"), (shape, how)
+        message = old.run([old.export("refused")], src=placed, fails="")
+        print("main's designs export byte for byte the same, and go back to main; main's exporter refuses placed tabs:",
+              message.strip().splitlines()[0][:200])
+print("Profile Tabs: ok")

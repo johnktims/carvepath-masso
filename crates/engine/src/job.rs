@@ -594,9 +594,18 @@ pub fn rotary_tag(axis: crate::setup::WrapAxis) -> &'static str {
 /// the key as an unknown rotary tag and refuses the design.
 pub const START_DEPTH_TAG: &str = "start_depth";
 
-/// The list inside a saved `toolpaths` value, without its start depth tag; None when untagged.
-pub fn start_depth_tagged(toolpaths: &serde_json::Value) -> Option<&serde_json::Value> {
-    toolpaths.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(START_DEPTH_TAG))
+/// The key a toolpath list with a Profile's placed tabs is saved under, around any other tag. A
+/// build that doesn't know them would cut the parts free: it reads the key as an unknown rotary
+/// tag and refuses the design.
+pub const PLACED_TABS_TAG: &str = "placed_tabs";
+
+/// The list inside a saved `toolpaths` value, or its rotary or underside tag, without the tags
+/// that only keep older builds out.
+pub fn without_guards(mut toolpaths: &serde_json::Value) -> &serde_json::Value {
+    for tag in [PLACED_TABS_TAG, START_DEPTH_TAG] {
+        toolpaths = toolpaths.as_object().filter(|o| o.len() == 1).and_then(|o| o.get(tag)).unwrap_or(toolpaths);
+    }
+    toolpaths
 }
 
 impl Job {
@@ -605,6 +614,10 @@ impl Job {
         if self.toolpaths.iter().any(|t| t.start_depth != 0.0) {
             let paths = value["toolpaths"].take();
             value["toolpaths"] = serde_json::json!({ START_DEPTH_TAG: paths });
+        }
+        if self.toolpaths.iter().any(|t| matches!(&t.kind, Kind::Profile(p) if !p.placed_tabs.is_empty())) {
+            let paths = value["toolpaths"].take();
+            value["toolpaths"] = serde_json::json!({ PLACED_TABS_TAG: paths });
         }
         value
     }
@@ -664,9 +677,7 @@ impl Job {
         let setup = crate::setup::stored(metadata)?;
         let Some(raw) = stored(metadata).filter(|v| !v.is_null()) else { return Ok((Self::default(), setup)) };
         let mut value = raw.clone();
-        if let Some(paths) = start_depth_tagged(&value["toolpaths"]) {
-            value["toolpaths"] = paths.clone();
-        }
+        value["toolpaths"] = without_guards(&value["toolpaths"]).clone();
         if value["toolpaths"].is_object() {
             // `setup::stored` has already matched the tag to Machine Setup's cylinder axis,
             // or an underside tag to a planar job.
@@ -799,13 +810,29 @@ pub fn compute(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Err
     Ok(ops)
 }
 
+/// How closely curves are followed, mm.
+const OUTLINE_STEP: f64 = 0.15;
+
+fn shapes_of(def: &ToolpathDef, picked: &Sketch, indices: &[usize]) -> Result<Vec<crate::Region>, Error> {
+    let r = if indices.is_empty() { crate::sketch_regions(picked, OUTLINE_STEP)?.0 } else { crate::picked_regions(picked, indices, OUTLINE_STEP)? };
+    if r.is_empty() {
+        return err(format!("{}: sketch '{}' has no closed profiles", def.name, picked.name));
+    }
+    Ok(r)
+}
+
+/// The closed shapes a toolpath cuts in `sketch` now, as [`compute`] takes them.
+pub fn cut_shapes(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<crate::Region>, Error> {
+    shapes_of(def, &def.picked(sketch)?, &def.profile_indices(sketch)?)
+}
+
 /// [`compute`] as if the toolpath began at the material's top.
 fn compute_from_top(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>, Error> {
     // Only what was picked, for every kind of toolpath.
     let indices = def.profile_indices(sketch)?;
     let picked = def.picked(sketch)?;
     let sketch = &picked;
-    let step = 0.15;
+    let step = OUTLINE_STEP;
     let named = |mut ops: Vec<Operation>| {
         for o in &mut ops {
             o.name = if o.name.starts_with(def.kind.label()) || o.name == def.kind.label() {
@@ -816,13 +843,7 @@ fn compute_from_top(def: &ToolpathDef, sketch: &Sketch) -> Result<Vec<Operation>
         }
         ops
     };
-    let regions = || -> Result<Vec<crate::Region>, Error> {
-        let r = if indices.is_empty() { crate::sketch_regions(sketch, step)?.0 } else { crate::picked_regions(sketch, &indices, step)? };
-        if r.is_empty() {
-            return err(format!("{}: sketch '{}' has no closed profiles", def.name, sketch.name));
-        }
-        Ok(r)
-    };
+    let regions = || shapes_of(def, sketch, &indices);
     match &def.kind {
         Kind::Vcarve { params, v_tool, clear_tool } => {
             let params = &clearing_params(params, clear_tool.as_ref());
