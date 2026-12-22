@@ -885,21 +885,6 @@ fn units_label(u: setup::JobUnits) -> &'static str {
     }
 }
 
-/// Show the Tool Database panel with the design's tool database (scripts; the ribbon's Tool
-/// Database is `load`). The default database is written the first time, from the starter set.
-pub fn open() -> Result<Value, PluginError> {
-    if crate::in_preview() {
-        return Ok(json!({ "note": "opens the Tool Database panel" }));
-    }
-    let st = crate::read_setup()?;
-    let name = current(&st);
-    let lib = read_named(&name)?;
-    if on_file(&name)?.is_none() {
-        write_named(&name, &lib)?;
-    }
-    show(&lib, &st, &name)
-}
-
 /// Fill in the panel from `lib` and show it.
 fn show(lib: &Library, st: &setup::Setup, name: &str) -> Result<Value, PluginError> {
     remember_for_forms(lib, st)?;
@@ -1664,12 +1649,14 @@ mod tests {
     }
 
     #[test]
-    fn no_dialog_has_a_preview_and_panels_start_hidden() {
+    fn only_profile_tabs_has_a_preview_and_panels_start_hidden() {
         let manifest: Value = serde_json::from_str(include_str!("../../../packaging/plugin/plugin.json")).unwrap_or(Value::Null);
         let entries = manifest["runtime"]["entries"].as_array().cloned().unwrap_or_default();
         assert!(!entries.is_empty());
         for entry in entries {
-            assert_eq!(entry["input_schema"]["x-solidcraft-preview"], json!(false), "{}: no dialog has a Preview box", entry["name"]);
+            // Profile Tabs alone has one: its tabs are seen in the view, then kept or cancelled together.
+            let preview = if entry["name"] == crate::tabs::FORM { Value::Null } else { json!(false) };
+            assert_eq!(entry["input_schema"]["x-solidcraft-preview"], preview, "{}: no other dialog has a Preview box", entry["name"]);
             // A dialog with section headings lets them fold.
             let props = entry["input_schema"]["properties"].as_object().cloned().unwrap_or_default();
             if props.values().any(|f| f.get("x-solidcraft-section").is_some()) {

@@ -566,10 +566,7 @@ impl Setup {
 pub fn stored(metadata: &Value) -> Result<Setup, String> {
     let setup = stored_alone(metadata)?;
     setup.check_axis_zero()?;
-    let mut raw_paths = crate::job::stored(metadata).map(|job| &job["toolpaths"]);
-    if let Some(inner) = raw_paths.and_then(crate::job::start_depth_tagged) {
-        raw_paths = Some(inner);
-    }
+    let raw_paths = crate::job::stored(metadata).map(|job| crate::job::without_guards(&job["toolpaths"]));
     let relief_in = |list: &Value| list.as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "rotary_relief"));
     if raw_paths.is_some_and(|paths| paths.is_array() && relief_in(paths)) {
         return Err("rotary relief requires its dedicated cylinder-axis tag".into());
@@ -680,7 +677,7 @@ fn stored_alone(metadata: &Value) -> Result<Setup, String> {
 /// An X list whose setup names a Y cylinder without a diameter is no older build's doing, and is
 /// not offered a restore.
 pub fn dropped_wrap(metadata: &Value) -> Option<(WrapAxis, Setup)> {
-    let paths = crate::job::stored(metadata)?.get("toolpaths")?.as_object()?;
+    let paths = crate::job::without_guards(crate::job::stored(metadata)?.get("toolpaths")?).as_object()?;
     let [(tag, list)] = paths.iter().collect::<Vec<_>>()[..] else { return None };
     if !list.is_array() {
         return None;

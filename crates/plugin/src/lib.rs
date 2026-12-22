@@ -10,7 +10,7 @@ use carvepath_engine::image::{self as img, Gray, ImagePlace};
 use carvepath_engine::job::{self, Job, Kind, METADATA_KEY, Plane, ToolpathDef, compute, compute_relief_in};
 use carvepath_engine::ops::Operation;
 use carvepath_engine::relief;
-use carvepath_engine::{parse_sketch, setup};
+use carvepath_engine::{Sketch, parse_sketch, setup};
 use craft::plugin::commands;
 use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
 use form::{Source, Toolpath, flag, num, text, word};
@@ -22,6 +22,7 @@ use std::rc::Rc;
 
 mod form;
 mod panel;
+mod tabs;
 mod tooldb;
 mod toolfind;
 mod toolpaths_panel;
@@ -1012,7 +1013,7 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
     let inspected = run("sketch.inspect", json!({ "sketch": sketch_ref }))?;
     let plane = Plane::of_sketch(&inspected).ok_or_else(|| bad("sketch", "sketch.inspect gave no world_plane"))?;
     let sketch = parse_sketch(&inspected.to_string()).map_err(|e| bad("sketch", e.to_string()))?;
-    let (mut job, st) = read_job_setup()?;
+    let (job, st) = read_job_setup()?;
     let mut def = new_def(&job, kind, p, sketch.name.clone(), profiles, curves, form);
     // Every profile of a text or of the sketch: the toolpath follows its edits from now on.
     def.keep_picks(&sketch).map_err(|e| bad("profiles", e.to_string()))?;
@@ -1023,8 +1024,14 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
             return Err(bad("start_depth", "a wrapped (rotary) job cuts from the cylinder's surface: set the start depth to 0"));
         }
     }
+    save_sketch_toolpath(def, &sketch, plane, job, &st, flag(p, "preview", true))
+}
+
+/// Save a toolpath cut from `sketch`, on `plane`, in `job`'s list, and draw it (`draw`) or remove
+/// its drawing.
+fn save_sketch_toolpath(def: ToolpathDef, sketch: &Sketch, plane: Plane, mut job: Job, st: &setup::Setup, draw: bool) -> Result<Value, PluginError> {
     // Compute now: it checks the settings against the geometry before saving.
-    let ops = compute(&def, &sketch).map_err(|e| bad("settings", e.to_string()))?;
+    let ops = compute(&def, sketch).map_err(|e| bad("settings", e.to_string()))?;
     let name = def.name.clone();
     // In the design's coordinates, as Export G-code reads them, for the warnings against the
     // material (a sketch off the XY plane is refused there).
@@ -1034,13 +1041,13 @@ fn save_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginE
         Ok(()) => placed,
         Err(_) => Vec::new(),
     };
-    let shown = flag(p, "preview", true).then(|| (ops.clone(), plane));
-    let preview = store(&mut job, &st, def, &ops, Map::new(), shown, (setup::Side::One, &placed))?;
+    let shown = draw.then(|| (ops.clone(), plane));
+    let preview = store(&mut job, st, def, &ops, Map::new(), shown, (setup::Side::One, &placed))?;
     Ok(json!({
         "saved": name,
         "sketch": sketch.name,
-        "operations": summary(&ops, &placed, &st),
-        "warning": material_warning(&placed, &st),
+        "operations": summary(&ops, &placed, st),
+        "warning": material_warning(&placed, st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "sketch"),
     }))
@@ -1760,6 +1767,9 @@ fn toolpath_fields(t: &Toolpath, s: &setup::Setup, values: &Value) -> Value {
             );
         }
     }
+    if t.kind == "profile" {
+        tabs::profile_fields(values, &mut o);
+    }
     if t.kind == "inlay" {
         inlay_readouts(values, u, &mut o);
         // Older scripts' names for the gaps: read, never shown (a form is upgraded to the gaps).
@@ -1830,6 +1840,7 @@ impl exports::craft::plugin::dialog_provider::Guest for Plugin {
         let out = match (entry.as_str(), form::toolpath(&entry)) {
             ("job-setup", _) => job_setup_fields(&s, &values),
             ("material-setup", _) => machine_setup_fields(&s, &values, restoring),
+            (tabs::FORM, _) => tabs::fields(&read_job()?, &s, &values),
             (tooldb::EDIT_FORM, _) => tooldb::editor_hook(&values),
             (tooldb::LOAD_FORM, _) => tooldb::load_hook(&s, &values),
             (_, Some(t)) => toolpath_fields(t, &s, &values),
@@ -1844,6 +1855,9 @@ impl exports::craft::plugin::dialog_provider::Guest for Plugin {
 fn apply_toolpath_form(t: &Toolpath, mut p: Value) -> Result<Value, PluginError> {
     // An older inlay form is kept, and read, with the glue gap and surface clearance.
     form::upgrade_inlay(t.entry, &mut p);
+    if t.kind == "profile" {
+        tabs::settle(&mut p);
+    }
     // Toolpath forms are always in the job's units.
     if let Some(j) = read_setup()?.job {
         p["units"] = json!(word(j.units));
@@ -1901,6 +1915,7 @@ impl exports::craft::plugin::entry::Guest for Plugin {
         }
         let out = match entry.as_str() {
             "toolpaths-manage" => manage(&p)?,
+            tabs::FORM => tabs::apply(&p)?,
             // The ribbon button opens the panel; the panel's own events come back here too.
             "toolpaths" if p.get("panel").is_some() => toolpaths_panel::on_change(&p)?,
             "toolpaths" => toolpaths_panel::open()?,
@@ -1910,26 +1925,22 @@ impl exports::craft::plugin::entry::Guest for Plugin {
             "toolpath-redraw-changed" => toolpaths_panel::redraw_changed()?,
             "job-setup" => job_setup(&p)?,
             // Setup › Tool Database loads a tool database for the design and shows the panel.
+            // The panel's own events come here too: a plugin has at most 32 entries.
+            tooldb::LOAD_FORM if p.get("panel").is_some() => tooldb::on_change(&p)?,
             tooldb::LOAD_FORM => tooldb::load(&p)?,
-            // The panel's own events; a script's call shows the panel.
-            "tool-database" if p.get("panel").is_some() => tooldb::on_change(&p)?,
-            "tool-database" => tooldb::open()?,
             "tool-new" | "tool-copy" | "tool-delete" => tooldb::action(&entry, &p)?,
             "tool-edit" => tooldb::edit(&p)?,
             tooldb::EDIT_FORM => tooldb::apply_edit(&p)?,
             "material-setup" | "machine-setup" => material_setup(&p)?,
             other => return Err(PluginError::Unsupported(format!("unknown entry {other}"))),
         };
-        if matches!(entry.as_str(), "toolpaths-manage" | "job-setup" | "material-setup" | "machine-setup") {
+        if matches!(entry.as_str(), "toolpaths-manage" | tabs::FORM | "job-setup" | "material-setup" | "machine-setup") {
             toolpaths_panel::refresh_quietly();
         }
         // The Tool Database panel shows the design's own database, and only once one is loaded
         // for it: other commands bring it up to date, or hide it. (It starts hidden, declared
         // `initially_visible: false`, but stays open when the user moves to a design without one.)
-        let tool_db = matches!(
-            entry.as_str(),
-            "tool-database" | tooldb::LOAD_FORM | tooldb::EDIT_FORM | "tool-new" | "tool-copy" | "tool-delete" | "tool-edit"
-        );
+        let tool_db = matches!(entry.as_str(), tooldb::LOAD_FORM | tooldb::EDIT_FORM | "tool-new" | "tool-copy" | "tool-delete" | "tool-edit");
         if !tool_db && sync_tools && !in_preview() {
             tooldb::sync_panel_quietly();
         }

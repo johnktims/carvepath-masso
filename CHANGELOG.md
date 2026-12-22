@@ -6,6 +6,16 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: **Profile Tabs** (Cut) places holding tabs on a saved Profile wherever a sketch line drawn
+  across its parts crosses them, so the tabs line up across a sheet of nested parts. The view shows
+  them before you accept or cancel them together, and the line's sketch is deleted afterwards.
+  Single tabs can be added, moved and deleted, and automatic tabs turned into placed ones. Tabs
+  are kept on the part's outline through save, reopen and Redraw; when the shape changes from under
+  them the Toolpaths panel says so and Export refuses the toolpath until they are fixed. Their
+  length, thickness and shape are the Profile's. An earlier build refuses a design with placed
+  tabs. Automatic tabs, and every design without placed ones, export byte for byte as before.
+- Changed: the `tool-database` entry is gone, as SolidCraft allows a plugin 32 entries. A script
+  that ran it to show the Tool Database panel runs `tool-library` with no parameters instead.
 - Added: **Start depth** on Profile, Pocket, Drilling, V-carve and Quick Engrave begins the
   toolpath below the material's top, in the floor of a recess: its depth counts from there (start
   5, depth 3: down to Z-8), with no passes spent in air. Rapids stay above the top; each pass is

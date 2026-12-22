@@ -65,7 +65,7 @@ fn fill_missing_times() -> Result<(), PluginError> {
     Ok(())
 }
 
-fn selected() -> Option<String> {
+pub fn selected() -> Option<String> {
     stored(SELECTED_KEY)
 }
 
@@ -194,6 +194,9 @@ fn status_text(
     seen: &mut std::collections::HashMap<String, String>,
 ) -> String {
     let mut parts: Vec<String> = vec![status(job, def, st, seen)];
+    if parts[0] == CHANGED {
+        parts.extend(crate::tabs::stale_note(def));
+    }
     parts.retain(|p| !p.is_empty());
     parts.extend(material_notes(job, def, st));
     parts.join(" · ")
@@ -433,7 +436,7 @@ pub fn edit(p: &Value) -> Result<Value, PluginError> {
 
 /// Refuses a toolpath picked by an earlier build whose sketch or setup changed since (see
 /// `carvepath_engine::job::check_legacy_picks`), naming it.
-fn check_legacy_picks(job: &carvepath_engine::job::Job, t: &carvepath_engine::job::ToolpathDef) -> Result<(), PluginError> {
+pub fn check_legacy_picks(job: &carvepath_engine::job::Job, t: &carvepath_engine::job::ToolpathDef) -> Result<(), PluginError> {
     if !t.legacy_picks() {
         return Ok(());
     }

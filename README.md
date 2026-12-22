@@ -51,7 +51,7 @@ In SolidCraft's **Model** tab, the **Plugins** group holds Carvepath's five fami
 | Family | Commands |
 | --- | --- |
 | **Setup** | [Job Setup, Machine Setup](#job-and-machine-setup), [Tool Database](#tool-database) |
-| **Cut** | [Toolpaths](#toolpaths): Profile, Pocket, Drilling, Chamfer, Thread Milling |
+| **Cut** | [Toolpaths](#toolpaths): Profile, [Profile Tabs](#profile-tabs), Pocket, Drilling, Chamfer, Thread Milling |
 | **Carve** | [Toolpaths](#toolpaths): V-carve, Inlay, Quick Engrave, Fluting, Prism, Photo V-carve |
 | **Relief** | [Toolpaths](#toolpaths): 3D Roughing, 3D Finishing |
 | **Laser** | [Laser Profile](#laser-cutting-experimental) (experimental) |
@@ -230,6 +230,44 @@ pass is the first below the start depth. 0, the default, is the top.
 - A design with a start depth is saved so that an earlier Export G-code refuses it ("rotary
   toolpaths require a wrap diameter in Machine Setup") instead of cutting it from the top. Designs
   without one are saved, and export, as before.
+
+### Profile Tabs
+
+A Profile's own form spaces its holding tabs evenly (a count or a distance). **Cut › Profile
+Tabs** places them where you want them on a saved Profile, all in line across a sheet of nested
+parts in one go:
+
+1. Draw a straight line across the parts, in a sketch of its own on the same plane (or a parallel
+   one).
+2. Open **Profile Tabs**, choose the Profile and pick the line. The view shows a block for each
+   tab, where the line crosses an outline the Profile cuts: as long and thick as the tab, as wide
+   as the cut. A contour crossed several times gets a tab at each crossing.
+3. **Run** keeps them all, as one undo step, and deletes the line's sketch when it holds nothing
+   else; **Cancel** keeps none.
+
+Shapes the Profile doesn't cut, an outline the line only touches and an edge it runs along get no
+tab, and a line drawn again adds none twice. **Do** also adds one tab, moves one or deletes one, at
+a sketch point or an X and Y in the Profile's sketch; the tab goes on the nearest outline. **Turn
+the automatic tabs into placed ones** makes a Profile's evenly spaced tabs yours to move.
+
+The tabs' length, thickness and shape (flat or ramped) are the Profile's, set in its form. Placed
+tabs come on top of its automatic ones; set its tabs to 0 for placed ones only. They are kept on
+the part's outline, so they stay beside the same spot when the side, cutter or allowance changes.
+A tab that can't be cut as asked (it would run into another, the cutter can't reach its spot, or the
+cut runs past it again and through it, as down the other side of a narrow notch) shows as a cross in
+the view and as a warning on the toolpath. So does a tab at a corner that holds by less than half
+its length: the cut before it and the cut after it come near each other round the corner, and beside
+a square inside one a tab half as long as the cutter is wide can hold nothing at all. Keep the tab's
+end a cutter's width from the corner to have all of it, or make the tabs longer. The warning is
+about the tab, not the material it joins: where two walls are little more than two cutters apart,
+the strip left between them can be thinner than the tab. When a shape moves or changes from under
+its tabs, the Toolpaths panel says which are off it, and Redraw and Export refuse the toolpath until
+they are moved or deleted; tabs still on an outline stay where they are.
+
+SolidCraft 0.68 gives plugins no way to draw or drag in the view, which is why the line is a sketch
+line you pick and a tab is moved by a point or by numbers. The preview shows up to 60 tabs.
+An earlier Carvepath or exporter refuses a design with placed tabs, rather than cut it without them.
+`tools/profile_tabs_smoke.py` checks all this in SolidCraft against the exported G-code.
 
 ### Machining boundary (3D Roughing and 3D Finishing)
 

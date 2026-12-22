@@ -61,14 +61,14 @@
           "label": "Material",
           "kind": "text",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          },
          {
           "key": "machine",
           "label": "Machine",
           "kind": "text",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          }
         ]
        }
@@ -84,7 +84,7 @@
           "label": "Find",
           "kind": "text",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          }
         ]
        }
@@ -110,28 +110,28 @@
            "Thread mill",
            "Laser"
           ],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          },
          {
           "key": "maker",
           "label": "Manufacturer",
           "kind": "text",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          },
          {
           "key": "diameter",
           "label": "Diameter",
           "kind": "text",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          },
          {
           "key": "pinned",
           "label": "Pinned only",
           "kind": "toggle",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          },
          {
           "key": "status",
@@ -161,7 +161,7 @@
           "label": "Pinned",
           "kind": "toggle",
           "choices": [],
-          "on_change": "tool-database"
+          "on_change": "tool-library"
          }
         ]
        }
@@ -185,7 +185,7 @@
          }
         ],
         "select": "single",
-        "on_select": "tool-database",
+        "on_select": "tool-library",
         "on_edit": "tool-edit"
        }
       }
