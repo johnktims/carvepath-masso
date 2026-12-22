@@ -848,7 +848,8 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     for (r, region) in regions.iter().enumerate() {
         let before = passes.len();
         let finals = side_loops(region, p.side, d, p.step);
-        let tabs: Vec<P2> = finals.iter().flat_map(|(ring, _)| even_tabs(ring)).collect();
+        // The automatic tabs on each loop of the final outline.
+        let tabs: Vec<Vec<P2>> = finals.iter().map(|(ring, _)| even_tabs(ring)).collect();
         for (ring, _) in &finals {
             let perimeter = ring_length(ring);
             match (wanted(perimeter), fit(perimeter)) {
@@ -858,7 +859,6 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
             }
         }
         let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
-        let near = last + p.step + 1e-3;
         // The tabs placed on this shape, on the final outline's loops and on the passes down.
         let placed_on =
             |l: usize| -> Vec<P2> { placed.iter().flat_map(|s| &s.centres).filter(|c| (c.shape, c.ring) == (r, l)).map(|c| c.at).collect() };
@@ -884,19 +884,23 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
             rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
         };
         let (rough_nest, final_nest) = (nest(&rough), nest(&finals));
+        let rough: Vec<Vec<P2>> = rough.into_iter().map(|(ring, material_inside)| orient(ring, material_inside, p.direction)).collect();
+        let mut tabs_down = if last > 0.0 {
+            intervals_beside(&finals, &tabs, &rough, lift, p.tool.radius(), 6.0 * last + p.step)
+        } else {
+            vec![Vec::new(); rough.len()]
+        };
         let mut levels: Vec<usize> = rough_nest.iter().chain(&final_nest).copied().collect();
         levels.sort_unstable_by(|a, b| b.cmp(a));
         levels.dedup();
         for level in levels {
-            for (l, ((ring, material_inside), _)) in rough.iter().zip(&rough_nest).enumerate().filter(|(_, (_, n))| **n == level) {
-                let ring = orient(ring.clone(), *material_inside, p.direction);
-                let perimeter = ring_length(&ring);
-                let mut intervals =
-                    if last > 0.0 { tab_intervals(&ring, &tabs, near, lift) } else { tab_intervals(&ring, &even_tabs(&ring), 1e-6, lift) };
-                intervals.extend(placed_intervals(&ring, &placed_down[l], lift));
+            for (l, (ring, _)) in rough.iter().zip(&rough_nest).enumerate().filter(|(_, (_, n))| **n == level) {
+                let perimeter = ring_length(ring);
+                let mut intervals = if last > 0.0 { std::mem::take(&mut tabs_down[l]) } else { tab_intervals(ring, &even_tabs(ring), 1e-6, lift) };
+                intervals.extend(intervals_once_round(ring, &placed_down[l], lift));
                 let mut prev = 0.0;
                 for &depth in &depths {
-                    let pts = ramp_closed(&ring, -depth, -prev, p.ramp_angle_deg);
+                    let pts = ramp_closed(ring, -depth, -prev, p.ramp_angle_deg);
                     let pts = if !intervals.is_empty() && -depth < tab_top { with_tabs(pts, perimeter, &intervals) } else { pts };
                     passes.push(Pass::cut(simplify(&pts, 0.002)));
                     prev = depth;
@@ -906,8 +910,8 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
                 for (l, ((ring, material_inside), _)) in finals.iter().zip(&final_nest).enumerate().filter(|(_, (_, n))| **n == level) {
                     let ring = orient(ring.clone(), *material_inside, p.direction);
                     let perimeter = ring_length(&ring);
-                    let mut intervals = tab_intervals(&ring, &tabs, 1e-3, lift);
-                    intervals.extend(placed_intervals(&ring, &placed_on(l), lift));
+                    let mut intervals = intervals_once_round(&ring, &tabs[l], lift);
+                    intervals.extend(intervals_once_round(&ring, &placed_on(l), lift));
                     // Down the cleared slot beside the wall, then once round at full depth.
                     let pts = ramp_closed(&ring, -p.depth, -p.depth, 0.0);
                     let pts = if !intervals.is_empty() { with_tabs(pts, perimeter, &intervals) } else { pts };
@@ -1051,17 +1055,84 @@ pub(crate) fn tab_intervals(ring: &[P2], centres: &[P2], within: f64, lift: f64)
     centres.iter().map(|&c| nearest_along(ring, c)).filter(|&(_, dist)| dist <= within).map(|(at, _)| (at - lift / 2.0, at + lift / 2.0)).collect()
 }
 
-/// [`tab_intervals`] for placed tabs, whose centres are on `ring`. One can lie over the ring's
-/// first point, either way: it is given at both ends of the ring, so that a pass once round lifts
-/// for the part of it at each.
-fn placed_intervals(ring: &[P2], centres: &[P2], lift: f64) -> Vec<(f64, f64)> {
-    let perimeter = ring_length(ring);
-    let mut v = tab_intervals(ring, centres, 1e-6, lift);
+/// [`tab_intervals`] for tabs whose centres are on `ring` but anywhere along it.
+fn intervals_once_round(ring: &[P2], centres: &[P2], lift: f64) -> Vec<(f64, f64)> {
+    at_both_ends(tab_intervals(ring, centres, 1e-6, lift), ring_length(ring))
+}
+
+/// A tab can lie over the ring's first point, either way: it is given at both ends of the ring, so
+/// that a pass once round lifts for the part of it at each.
+fn at_both_ends(mut v: Vec<(f64, f64)>, perimeter: f64) -> Vec<(f64, f64)> {
     let before = v.iter().filter(|i| i.0 < 0.0).map(|i| (i.0 + perimeter, i.1 + perimeter));
     let after = v.iter().filter(|i| i.1 > perimeter).map(|i| (i.0 - perimeter, i.1 - perimeter));
     let over: Vec<(f64, f64)> = before.chain(after).collect();
     v.extend(over);
     v
+}
+
+/// From `a` to `b` along a closed ring, the short way round: negative against its direction.
+fn short_way(a: f64, b: f64, perimeter: f64) -> f64 {
+    let d = (b - a).rem_euclid(perimeter);
+    if d > perimeter / 2.0 { d - perimeter } else { d }
+}
+
+/// The stretches of each of the `down` loops (arc length) to lift beside the tabs centred at
+/// `centres` on each of the `finals`, so that the passes down leave as much of a tab as the final
+/// pass does: all that runs beside the stretch the final pass lifts for (longer round an outer
+/// corner), at least the plan's `lift` (an inside corner is shorter), and on until the cutter
+/// is as clear of the tab as in the final pass. A `down` loop further than `within` from the
+/// final one does not run beside it.
+fn intervals_beside(finals: &[(Vec<P2>, bool)], centres: &[Vec<P2>], down: &[Vec<P2>], lift: f64, radius: f64, within: f64) -> Vec<Vec<(f64, f64)>> {
+    const STEP: f64 = 0.25;
+    let lengths: Vec<f64> = down.iter().map(|ring| ring_length(ring)).collect();
+    let beside = |q: P2| {
+        let near = down.iter().map(|ring| nearest_along(ring, q)).enumerate().min_by(|x, y| x.1.1.total_cmp(&y.1.1));
+        near.filter(|(_, (_, d))| *d <= within).map(|(l, (s, _))| (l, s))
+    };
+    let mut out = vec![Vec::new(); down.len()];
+    for ((ring, _), centres) in finals.iter().zip(centres) {
+        let perimeter = ring_length(ring);
+        for &c in centres {
+            let middle = nearest_along(ring, c).0;
+            // Evenly along `length` of the final loop, the tab in the middle.
+            let along = |length: f64| -> Vec<P2> {
+                let n = (length / STEP).ceil().max(1.0) as usize;
+                (0..=n).map(|k| point_at(ring, (middle + length * (k as f64 / n as f64 - 0.5)).rem_euclid(perimeter))).collect()
+            };
+            let (lifted, tab) = (along(lift), along(lift - 2.0 * radius));
+            let clear = |q: P2| tab.iter().map(|&t| len2(t, q)).fold(f64::MAX, f64::min);
+            let ends = [lifted[0], lifted[lifted.len() - 1]];
+            // On each loop: the first and last place beside the tab, and the latest looked at.
+            let mut found: Vec<Option<(f64, f64, f64)>> = vec![None; down.len()];
+            for (l, s) in lifted.iter().filter_map(|&q| beside(q)) {
+                let (a, b, before) = found[l].unwrap_or((s, s, s));
+                let s = before + short_way(before, s, lengths[l]);
+                found[l] = Some((a.min(s), b.max(s), s));
+            }
+            let centre = beside(c);
+            for (l, f) in found.into_iter().enumerate() {
+                let Some((mut a, mut b, _)) = f else { continue };
+                let length = lengths[l];
+                if let Some((_, s)) = centre.filter(|c| c.0 == l) {
+                    let s = (a + b) / 2.0 + short_way((a + b) / 2.0, s, length);
+                    (a, b) = (a.min(s - lift / 2.0), b.max(s + lift / 2.0));
+                }
+                for (end, way) in [(&mut a, -1.0), (&mut b, 1.0)] {
+                    let at = |s: f64| point_at(&down[l], s.rem_euclid(length));
+                    let start = at(*end);
+                    let finals_end = if len2(start, ends[0]) < len2(start, ends[1]) { ends[0] } else { ends[1] };
+                    let wanted = clear(finals_end).min(radius) - 0.01;
+                    // No further than right past the tab's end.
+                    let more = (0..=(2.0 * radius / STEP) as usize).map(|k| k as f64 * STEP).find(|m| clear(at(*end + way * m)) >= wanted);
+                    *end += way * more.unwrap_or(2.0 * radius);
+                }
+                // Counted from the loop's first point.
+                let lap = ((a + b) / 2.0).div_euclid(length) * length;
+                out[l].extend(at_both_ends(vec![(a - lap, b - lap)], length));
+            }
+        }
+    }
+    out
 }
 
 // ----------------------------------------------------------------- pocket ----

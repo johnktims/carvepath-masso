@@ -6,6 +6,12 @@ from this repository and released together.
 
 ## Unreleased
 
+- Fixed: a Profile's automatic tabs were missing or too short on some passes when it had a final
+  pass. A tab at an inside corner could be cut away on the way down (a 40 x 30 mm inside cut with
+  one tab, not moved off corners, and a 0.5 mm final pass had none left), and one near where the
+  cut starts could lose a millimetre or more on any pass, the final one included. Every pass now
+  lifts for the whole of every tab. **Export again** any Profile with automatic tabs and a final
+  pass; its G-code can change. Without a final pass it is byte for byte the same.
 - Added: **Profile Tabs** (Cut) places holding tabs on a saved Profile wherever a sketch line drawn
   across its parts crosses them, so the tabs line up across a sheet of nested parts. The view shows
   them before you accept or cancel them together, and the line's sketch is deleted afterwards.
@@ -13,7 +19,7 @@ from this repository and released together.
   are kept on the part's outline through save, reopen and Redraw; when the shape changes from under
   them the Toolpaths panel says so and Export refuses the toolpath until they are fixed. Their
   length, thickness and shape are the Profile's. An earlier build refuses a design with placed
-  tabs. Automatic tabs, and every design without placed ones, export byte for byte as before.
+  tabs. Designs without placed tabs export as before, but for the fix above.
 - Changed: the `tool-database` entry is gone, as SolidCraft allows a plugin 32 entries. A script
   that ran it to show the Tool Database panel runs `tool-library` with no parameters instead.
 - Added: **Start depth** on Profile, Pocket, Drilling, V-carve and Quick Engrave begins the
