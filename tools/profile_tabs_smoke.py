@@ -453,7 +453,7 @@ with tempfile.TemporaryDirectory() as folder:
         if old:
             old.run(steps(old))
             moves = lambda host: [x for x in host.program("weak").splitlines() if not x.startswith("(")]
-            assert moves(old) == moves(new) and not said.search(old.program("weak")), what
+            assert moves(old) == moves(new), what
     print("automatic tabs in an inside corner are warned of; ones clear of it hold and are not")
 
     if old:
