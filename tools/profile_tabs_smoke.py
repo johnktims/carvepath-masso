@@ -254,7 +254,9 @@ with tempfile.TemporaryDirectory() as folder:
         out = new.run(setup(new) + sketch(new, "Parts", rect(new, [20, 20], [80, 60]))
                       + [profile(new, count=1, side="inside", final_pass=final, tab_shape=shape, direction=way)] + line(new, [10, y], [30, y])
                       + [tabs(new, line=picks()), new.step("sketch.inspect", sketch="Cut toolpath"), new.export("start")])
-        assert [t["at"] for t in out[-3]["tabs"]] == [[20, y]] and not out[-3]["tabs"][0]["warning"], out[-3]
+        assert [t["at"] for t in out[-3]["tabs"]] == [[20, y]], out[-3]
+        # All there, but so near the corner that it holds by little: said below.
+        assert "where the cut turns" in new.program("start")
         for cut in (cut_by(new.program("start")), drawn(out[-2])):
             for off in {0, final}:
                 x0 = 20 + TOOL / 2 + off
@@ -263,6 +265,26 @@ with tempfile.TemporaryDirectory() as folder:
                 assert low > -DEPTH + THICK - 1e-3, f"{way} {final} {shape}: cut to {low} in the tab, {off} mm off the last loop"
             assert floor(cut, (50, 20 + TOOL / 2)) == floor(cut, (50, 60 - TOOL / 2)) == -DEPTH
     print("a tab where the cut starts is whole, with and without a final pass")
+
+    # ---- Beside an inside corner the cut either side of a short tab meets and frees the middle: the
+    # gap between the two in the G-code, less the cutter, is what holds.
+    for (a, b, spot, bad), final in itertools.product((
+            ([10, 10], [30, 30], [20, 20], True), ([24, 10], [24, 30], [24, 20], True), ([25, 10], [25, 30], [25, 20], True),
+            ([50, 10], [50, 30], [50, 20], False)), (0, 0.5)):
+        design = folder / "corner.sc"
+        new.run(setup(new) + sketch(new, "Parts", rect(new, [20, 20], [80, 60]))
+                + [profile(new, count=1, side="inside", final_pass=final, tab_length=3)] + line(new, a, b), save=design)
+        block = new.run([new.step("carvepath.profile-tabs", preview=True, line=picks()), new.step("inspect.measure")], src=design)[-1]["bodies"]
+        crossed = max(x["bbox"]["max"][2] for x in block) - min(x["bbox"]["min"][2] for x in block) > 2 * THICK
+        out = new.run([tabs(new, line=picks()), new.export("corner")], src=design)
+        assert [t["at"] for t in out[0]["tabs"]] == [spot], out[0]
+        assert bool(out[0]["tabs"][0]["warning"]) == ("where the cut turns" in new.program("corner")) == crossed == bad, (spot, final, out[0], crossed)
+        deep = [(x, y) for x, y, z in cut_by(new.program("corner")) if z < THICK - DEPTH - 0.01 and math.dist((x, y), spot) < 16]
+        up = [q for q in deep if q[1] - 20 > q[0] - 20] if bad else [q for q in deep if q[0] < spot[0]]
+        rest = [q for q in deep if q not in set(up)]
+        holds = min(math.dist(p, q) for p in up for q in rest) - TOOL
+        assert (holds < 1.5) == bad and (bad or abs(holds - 3) < 0.25), (spot, final, holds)
+    print("a short tab beside an inside corner is crossed out and warned of; one mid-edge holds its whole length")
 
     # ---- The preview marks the tabs, and says nothing is wrong before a line is picked.
     design = folder / "two.sc"

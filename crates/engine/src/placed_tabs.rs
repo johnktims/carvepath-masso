@@ -136,6 +136,8 @@ pub enum Trouble {
     WholeLoop,
     /// The cut runs past it again and through it: another shape's, or its own in a narrow notch.
     CutAway,
+    /// The cut turns beside it and leaves less than half its length to hold by.
+    Narrow,
     /// Made this far from where it was placed, the nearest the cutter comes, mm.
     Moved(f64),
     /// It joins a neighbouring tab.
@@ -167,6 +169,8 @@ pub struct Spot {
 pub(crate) struct Cut<'a> {
     /// Each shape's loops, as the tool's centre follows them last.
     pub loops: &'a [Vec<Vec<P2>>],
+    /// Each shape's loops of the passes before the final one; empty without a final pass.
+    pub down: &'a [Vec<Vec<P2>>],
     /// The automatic tabs' centres on each of those loops.
     pub automatic: &'a [Vec<Vec<P2>>],
     /// From the outline to the tool's centre, mm: away from the shape, or into it (negative).
@@ -227,6 +231,8 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> Vec<Spot> {
     for s in out.iter_mut().filter(|s| matches!(s.trouble, None | Some(Trouble::Moved(_)))) {
         if s.centres.iter().any(|c| cut.span >= ring_length(&cut.loops[c.shape][c.ring])) {
             s.trouble = Some(Trouble::WholeLoop);
+        } else if s.centres.iter().any(|c| neck(cut, &on, c) < (cut.lift - cut.tool_diameter) / 2.0) {
+            s.trouble = Some(Trouble::Narrow);
         } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c) || lost_to_own(cut, &on, s.at, c) > MOST_LOST) {
             s.trouble = Some(Trouble::CutAway);
         } else if s.trouble.is_none() {
@@ -328,12 +334,54 @@ fn cut_away(cut: &Cut, on: &[Vec<Vec<f64>>], boxes: &[Vec<[f64; 4]>], own: &Cent
     false
 }
 
+/// How wide the tab at `own` is where it is narrowest: from the end of the cut before it to the
+/// start of the cut after it, less the cutter. On a straight cut that is its length; round a
+/// corner the two ends come nearer each other, and can leave nothing between them.
+fn neck(cut: &Cut, on: &[Vec<Vec<f64>>], own: &Centre) -> f64 {
+    const STEP: f64 = 0.25;
+    let ring = &cut.loops[own.shape][own.ring];
+    let tabs = &on[own.shape][own.ring];
+    // The cut either side of the tab, on its own loop and on the passes down beside it.
+    let mut sides: [Vec<P2>; 2] = Default::default();
+    let mut look = |ring: &[P2], here: f64, tabs: &[f64]| {
+        let perimeter = ring_length(ring);
+        // As far as a cut coming back round the end of a notch can reach the tab, but not round
+        // a small loop to its other side.
+        let far = cut.lift.min((perimeter - cut.lift) / 4.0).max(0.0);
+        for (side, way) in sides.iter_mut().zip([-1.0, 1.0]) {
+            for k in 0..=(far / STEP) as usize {
+                let s = (here + way * (cut.lift / 2.0 + k as f64 * STEP)).rem_euclid(perimeter);
+                if !tabs.iter().any(|&o| arc_between(o, s, perimeter) < cut.lift / 2.0 - 1e-6) {
+                    side.push(point_at(ring, s));
+                }
+            }
+        }
+    };
+    look(ring, nearest_along(ring, own.at).0, tabs);
+    let beside = cut.down.get(own.shape).and_then(|l| l.iter().min_by(|a, b| nearest_along(a, own.at).1.total_cmp(&nearest_along(b, own.at).1)));
+    if let Some(down) = beside {
+        let held: Vec<f64> = tabs.iter().map(|&s| nearest_along(down, point_at(ring, s)).0).collect();
+        // The passes down may run the other way round.
+        let (here, d) = (nearest_along(down, own.at).0, own.along);
+        let t = direction(down, here);
+        if t[0] * d[0] + t[1] * d[1] < 0.0 {
+            let turned: Vec<P2> = down.iter().rev().copied().collect();
+            let held: Vec<f64> = held.iter().map(|&s| nearest_along(&turned, point_at(down, s)).0).collect();
+            look(&turned, nearest_along(&turned, own.at).0, &held);
+        } else {
+            look(down, here, &held);
+        }
+    }
+    let [before, after] = sides;
+    before.iter().flat_map(|a| after.iter().map(|b| dist(*a, *b))).fold(f64::MAX, f64::min) - cut.tool_diameter
+}
+
 /// The most of a tab its own loop may cut into without a word: the sampling of a tight curve.
 const MOST_LOST: f64 = 0.05;
 
 /// How much of the tab at `own` (placed at `at` on the outline) its own loop cuts away where it
 /// comes back past it, as on the other side of a narrow notch: 0 for none, 1 for all. The cut
-/// running on from the tab, straight or round a corner, doesn't count.
+/// running on from the tab, straight or round a corner, is [`neck`]'s to judge.
 fn lost_to_own(cut: &Cut, on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
     const STEP: f64 = 0.25;
     const SLACK: f64 = 0.05;
@@ -407,6 +455,11 @@ pub fn warnings(spots: &[Spot]) -> Vec<String> {
             "are longer than the cut around their shape, which stays uncut at the bottom",
         ),
         say(which(&|t| *t == Trouble::CutAway), "is cut into where the cut runs past it again", "are cut into where the cut runs past them again"),
+        say(
+            which(&|t| *t == Trouble::Narrow),
+            "holds by less than half its length where the cut turns: move it away from the corner or make the tabs longer",
+            "hold by less than half their length where the cut turns: move them away from the corner or make the tabs longer",
+        ),
         say(
             which(&|t| matches!(t, Trouble::Moved(_))),
             &format!("is made up to {furthest:.1} mm from where it is placed, the nearest the cutter comes"),

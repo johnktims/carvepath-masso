@@ -253,14 +253,16 @@ the automatic tabs into placed ones** makes a Profile's evenly spaced tabs yours
 The tabs' length, thickness and shape (flat or ramped) are the Profile's, set in its form. Placed
 tabs come on top of its automatic ones; set its tabs to 0 for placed ones only. They are kept on
 the part's outline, so they stay beside the same spot when the side, cutter or allowance changes.
-A tab that can't be cut as asked (it would run into another, the cutter can't reach its spot, or
-the cut runs past it again and through it, as down the other side of a narrow notch) shows as a
-cross in the view and as a warning on the toolpath. Beside a square inside corner the cut
-turning the corner takes part of a tab without a warning: up to a fifth of one as long as the cutter
-is wide, two fifths of one half that long. Keep the tab's end a cutter's width from the corner to
-have all of it. When a shape moves or changes from under its tabs, the Toolpaths panel
-says which are off it, and Redraw and Export refuse the toolpath until they are moved or deleted;
-tabs still on an outline stay where they are.
+A tab that can't be cut as asked (it would run into another, the cutter can't reach its spot, or the
+cut runs past it again and through it, as down the other side of a narrow notch) shows as a cross in
+the view and as a warning on the toolpath. So does a tab at a corner that holds by less than half
+its length: the cut before it and the cut after it come near each other round the corner, and beside
+a square inside one a tab half as long as the cutter is wide can hold nothing at all. Keep the tab's
+end a cutter's width from the corner to have all of it, or make the tabs longer. The warning is
+about the tab, not the material it joins: where two walls are little more than two cutters apart,
+the strip left between them can be thinner than the tab. When a shape moves or changes from under
+its tabs, the Toolpaths panel says which are off it, and Redraw and Export refuse the toolpath until
+they are moved or deleted; tabs still on an outline stay where they are.
 
 SolidCraft 0.68 gives plugins no way to draw or drag in the view, which is why the line is a sketch
 line you pick and a tab is moved by a point or by numbers. The preview shows up to 60 tabs.

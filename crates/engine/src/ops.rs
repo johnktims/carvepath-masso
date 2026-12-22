@@ -748,15 +748,22 @@ pub fn tab_spots(regions: &[Region], p: &ProfileParams) -> Vec<crate::placed_tab
     let d = side_offset(p);
     let loops: Vec<Vec<Vec<P2>>> =
         regions.iter().map(|r| side_loops(r, p.side, d, p.step).into_iter().map(|(ring, _)| ring).collect::<Vec<_>>()).collect();
+    let last = if p.side == Side::On { 0.0 } else { p.final_pass };
+    let down: Vec<Vec<Vec<P2>>> = if last > 0.0 {
+        regions.iter().map(|r| side_loops(r, p.side, d + last, p.step).into_iter().map(|(ring, _)| ring).collect()).collect()
+    } else {
+        Vec::new()
+    };
     let automatic: Vec<Vec<Vec<P2>>> = loops.iter().map(|l| l.iter().map(|ring| plan.even(ring, p)).collect()).collect();
     let cut = crate::placed_tabs::Cut {
         loops: &loops,
+        down: &down,
         automatic: &automatic,
         offset: if p.side == Side::Inside { -d } else { d },
         lift: plan.lift,
         span: plan.span,
         tool_diameter: p.tool.diameter,
-        last: if p.side == Side::On { 0.0 } else { p.final_pass },
+        last,
     };
     crate::placed_tabs::spots(regions, &p.placed_tabs, &cut)
 }

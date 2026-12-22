@@ -270,7 +270,7 @@ fn a_corner_keeps_its_tab_on_every_pass() {
     // passes down meeting further out than the final one).
     for side in [Side::Outside, Side::Inside] {
         for final_pass in [0.0, 1.0] {
-            let p = ProfileParams { side, final_pass, placed_tabs: vec![[0.0, 0.0]], ..params() };
+            let p = ProfileParams { side, final_pass, tab_length: 12.0, placed_tabs: vec![[0.0, 0.0]], ..params() };
             let op = profile(&two()[..1], &p).unwrap();
             assert!(op.warnings.is_empty(), "{side:?} {final_pass}: {:?}", op.warnings);
             let c = tab_spots(&two()[..1], &p)[0].centres[0].at;
@@ -295,7 +295,8 @@ fn tabs_that_cannot_be_cut_as_asked_are_named() {
     // Inside, right beside a corner: the cutter stops 3 mm from both walls.
     let inside = ProfileParams { side: Side::Inside, ..params() };
     let r = two();
-    let p = with(inside.clone(), vec![[1.0, 0.0], [20.0, 0.0]]);
+    // Long enough to hold round it.
+    let p = with(ProfileParams { tab_length: 12.0, ..inside.clone() }, vec![[1.0, 0.0], [28.0, 0.0]]);
     let t = trouble(&r, &p);
     assert!(matches!(t[0], Some(Trouble::Moved(d)) if (d - 2.0).abs() < 1e-3), "{t:?}");
     assert_eq!(t[1], None);
@@ -407,7 +408,7 @@ fn a_tab_its_own_cut_comes_back_through_is_named() {
 
 #[test]
 fn an_ordinary_corner_or_curve_is_no_trouble() {
-    let shapes = [rect(0.0, 0.0, 60.0, 50.0), vec![[0.0, 0.0], [60.0, 0.0], [30.0, 51.96]], circle([0.0, 0.0], 15.0)];
+    let shapes = [rect(0.0, 0.0, 60.0, 50.0), circle([0.0, 0.0], 15.0)];
     for final_pass in [0.0, 0.5] {
         for outer in &shapes {
             let first = outer[0];
@@ -417,12 +418,126 @@ fn an_ordinary_corner_or_curve_is_no_trouble() {
                 assert_eq!(trouble(&[part(outer.clone())], &p), [None], "{at:?} of {} points", outer.len());
             }
         }
-        // Inside a square corner, from as near as the cutter comes.
-        for along in [3.175, 4.0, 5.0, 7.0, 12.0] {
+        // Inside a square corner, a little away from it.
+        for along in [7.0, 9.0, 12.0] {
             let p = ProfileParams { side: Side::Inside, final_pass, placed_tabs: vec![[along, 0.0]], ..quarter_inch() };
             assert_eq!(trouble(&[part(shapes[0].clone())], &p), [None], "inside, {along} from the corner");
         }
     }
+}
+
+/// The narrowest material that joins the middle of a shape to the sheet around it below the tabs'
+/// tops, measured on the toolpath: 0 when it is cut free. `inside` and `outside` are points on
+/// either side of the cut. Good to about 0.3 mm.
+fn bridge(op: &Operation, top: f64, inside: P2, outside: P2) -> f64 {
+    const H: f64 = 0.25;
+    let mut deep: Vec<(P2, P2)> = Vec::new();
+    for w in op.passes.iter().flat_map(|q| q.moves.windows(2)) {
+        let (a, b) = (w[0].to, w[1].to);
+        let seg = ([a[0], a[1]], [b[0], b[1]]);
+        if a[2].max(b[2]) < top - 0.01 && !deep.contains(&seg) {
+            deep.push(seg);
+        }
+    }
+    let r = op.tool.diameter / 2.0;
+    let lo = deep.iter().fold([f64::MAX; 2], |m, s| [m[0].min(s.0[0]), m[1].min(s.0[1])]).map(|v| v - 10.0);
+    let hi = deep.iter().fold([f64::MIN; 2], |m, s| [m[0].max(s.0[0]), m[1].max(s.0[1])]).map(|v| v + 10.0);
+    let n = [((hi[0] - lo[0]) / H) as usize + 1, ((hi[1] - lo[1]) / H) as usize + 1];
+    // How far each place is from the cut, in micrometres.
+    let mut known: Vec<Option<i64>> = vec![None; n[0] * n[1]];
+    let mut clear = |i: usize| -> i64 {
+        if let Some(c) = known[i] {
+            return c;
+        }
+        let q = [lo[0] + (i % n[0]) as f64 * H, lo[1] + (i / n[0]) as f64 * H];
+        let d = deep.iter().map(|&(a, b)| {
+            let (u, v) = ([b[0] - a[0], b[1] - a[1]], [q[0] - a[0], q[1] - a[1]]);
+            let t = ((u[0] * v[0] + u[1] * v[1]) / (u[0] * u[0] + u[1] * u[1]).max(1e-12)).clamp(0.0, 1.0);
+            (v[0] - u[0] * t).hypot(v[1] - u[1] * t)
+        });
+        let c = ((d.fold(f64::MAX, f64::min) - r) * 1000.0) as i64;
+        known[i] = Some(c);
+        c
+    };
+    let cell = |q: P2| {
+        ((q[1] - lo[1]) / H).round().clamp(0.0, (n[1] - 1) as f64) as usize * n[0]
+            + ((q[0] - lo[0]) / H).round().clamp(0.0, (n[0] - 1) as f64) as usize
+    };
+    // The way from one to the other that keeps furthest from the cut.
+    let (from, to) = (cell(inside), cell(outside));
+    let mut seen = vec![false; n[0] * n[1]];
+    let mut next = std::collections::BinaryHeap::from([(clear(from), from)]);
+    while let Some((c, i)) = next.pop() {
+        if c <= 0 || i == to {
+            return (2.0 * c as f64 / 1000.0).max(0.0);
+        }
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let (x, y) = ((i % n[0]) as i64, (i / n[0]) as i64);
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)] {
+            let (x, y) = (x + dx, y + dy);
+            if x >= 0 && y >= 0 && (x as usize) < n[0] && (y as usize) < n[1] {
+                let j = y as usize * n[0] + x as usize;
+                if !seen[j] {
+                    next.push((c.min(clear(j)), j));
+                }
+            }
+        }
+    }
+    0.0
+}
+
+#[test]
+fn a_tab_a_corner_leaves_little_of_is_named() {
+    let square = rect(0.0, 0.0, 40.0, 30.0);
+    let sharp = vec![[0.0, 0.0], [44.0, 0.0], [22.0, 38.0]];
+    // A notch in the top edge, 9.5 and 12.5 wide: tabs at its closed end.
+    let notch = |w: f64| vec![[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [15.0 + w, 30.0], [15.0 + w, 12.0], [15.0, 12.0], [15.0, 30.0], [0.0, 30.0]];
+    let corner: Vec<P2> = [0.0, 2.0, 4.0, 5.0, 6.5, 8.0, 10.0, 13.0, 17.0].map(|x| [x, 0.0]).to_vec();
+    let end: Vec<P2> = [15.0, 17.0, 19.0].map(|x| [x, 12.0]).to_vec();
+    let cases = [
+        (square.clone(), Side::Inside, [20.0, 15.0], corner.clone()),
+        (square.clone(), Side::Outside, [20.0, 15.0], corner.clone()),
+        (sharp.clone(), Side::Inside, [22.0, 13.0], corner[4..].to_vec()),
+        (sharp, Side::Outside, [22.0, 13.0], corner),
+        (notch(9.5), Side::Outside, [7.0, 6.0], end.clone()),
+        (notch(12.5), Side::Outside, [7.0, 6.0], end),
+    ];
+    let (mut named, mut quiet, mut wrong) = (0, 0, Vec::new());
+    for (outline, side, middle, places) in cases {
+        let r = [part(outline)];
+        for tab_length in [1.5, 3.0, 6.0, 10.0] {
+            for final_pass in [0.0, 0.5] {
+                for &at in &places {
+                    let p = ProfileParams { side, final_pass, tab_length, placed_tabs: vec![at], ..quarter_inch() };
+                    let wide = bridge(&profile(&r, &p).unwrap(), -7.0, middle, [-12.0, -12.0]);
+                    let t = trouble(&r, &p)[0];
+                    let told = matches!(t, Some(Trouble::Narrow | Trouble::CutAway));
+                    if told {
+                        named += 1
+                    } else {
+                        quiet += 1
+                    }
+                    // A tab a sharp corner cuts into is named even where enough of it holds.
+                    if if told { t == Some(Trouble::Narrow) && wide > tab_length * 0.5 + 0.35 } else { wide < tab_length * 0.5 - 0.35 } {
+                        wrong.push(format!("{side:?} {:?} {tab_length} tab, {final_pass} final, at {at:?}: {t:?}, held by {wide:.2}", r[0].outer));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong of {}: {wrong:#?}", wrong.len(), named + quiet);
+    assert!(named > 50 && quiet > 50, "{named} {quiet}");
+
+    // The one that held nothing, and what is said of it; clear of the corner, nothing is.
+    let at = |x: f64| ProfileParams { side: Side::Inside, tab_length: 3.0, placed_tabs: vec![[x, 0.0]], ..quarter_inch() };
+    let r = [part(square)];
+    assert_eq!(
+        profile(&r, &at(4.0)).unwrap().warnings,
+        ["placed tab 1 holds by less than half its length where the cut turns: move it away from the corner or make the tabs longer"]
+    );
+    assert!(profile(&r, &at(9.5)).unwrap().warnings.is_empty());
 }
 
 #[test]
@@ -440,7 +555,7 @@ fn no_tab_is_cut_into_without_a_word() {
                     let p = ProfileParams { side, tab_shape, final_pass, placed_tabs: at, ..quarter_inch() };
                     for (t, l) in trouble(&r, &p).into_iter().zip(left(&r, &p)) {
                         let what = format!("{side:?} {w} wide, {final_pass} final, {tab_shape:?}, {slip} apart: {t:?}, {l} left");
-                        assert!(t == Some(Trouble::CutAway) || l > 0.85, "{what}");
+                        assert!(matches!(t, Some(Trouble::CutAway | Trouble::Narrow)) || l > 0.85, "{what}");
                         assert!(t != Some(Trouble::CutAway) || l < 0.97, "{what}");
                         named += usize::from(t == Some(Trouble::CutAway));
                     }
