@@ -6,6 +6,12 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: a Profile warns when a tab, placed or automatic, joins material thinner than half the tab's
+  length. In a slot or an arm little wider than two cutters the cuts down both sides leave only a
+  sliver for it to hold on to (a 14 mm slot, 6.35 mm cutter: 1.3 mm, or 0.3 mm with a 0.5 mm final
+  pass). It looks for the widest way through each tab, past every cut, from the part to the sheet.
+  Two tabs level with each other across a narrow notch, which join the part only to itself, are now
+  warned of too. No move changes.
 - Added: a Profile warns when its automatic tabs hold by less than half their length, as placed ones
   do. An evenly spaced tab can land in an inside corner, where the cut either side of it leaves
   little or nothing of a short one (a 3 mm tab in the corner of a 60 x 40 mm inside cut, 6.35 mm

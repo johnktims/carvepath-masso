@@ -3,6 +3,13 @@
 use carvepath_engine::P2;
 use carvepath_engine::ops::Operation;
 
+/// A 60 x 40 part with a slot `w` wide in its top edge, 30 deep and `off` its middle.
+#[allow(dead_code)]
+pub fn slotted(w: f64, off: f64) -> Vec<P2> {
+    let (a, b) = (30.0 + off - w / 2.0, 30.0 + off + w / 2.0);
+    vec![[0.0, 0.0], [60.0, 0.0], [60.0, 40.0], [b, 40.0], [b, 10.0], [a, 10.0], [a, 40.0], [0.0, 40.0]]
+}
+
 /// The narrowest material that joins the middle of a shape to the sheet around it below the tabs'
 /// tops, measured on the toolpath: 0 when it is cut free. `inside` and `outside` are points on
 /// either side of the cut. Good to about 0.3 mm.

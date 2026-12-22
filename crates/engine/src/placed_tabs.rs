@@ -6,6 +6,7 @@
 //! the outline by the cutter's compensation, whatever tool, side or allowance is set later.
 
 use crate::ops::{nearest_along, point_at, ring_length};
+use crate::tab_hold::{Down, Loop, Material};
 use crate::{P2, Region, dist, signed_area};
 use std::collections::BTreeSet;
 
@@ -138,6 +139,9 @@ pub enum Trouble {
     CutAway,
     /// The cut turns beside it and leaves less than half its length to hold by.
     Narrow,
+    /// It is whole, but the material it joins on one side is thinner than half its length, as
+    /// between the cuts down both sides of a slot.
+    Thin,
     /// Made this far from where it was placed, the nearest the cutter comes, mm.
     Moved(f64),
     /// It joins a neighbouring tab.
@@ -183,6 +187,10 @@ pub(crate) struct Cut<'a> {
     pub tool_diameter: f64,
     /// How much nearer to its neighbours the passes before the final one run, mm.
     pub last: f64,
+    /// A `down` loop further than this from a tab does not run beside it, mm.
+    pub within: f64,
+    /// The shapes are what is kept, and the sheet around them the waste.
+    pub sheet_outside: bool,
 }
 
 /// Which way the shape's outline faces at `s` along `ring` and how far out along it a cut beside
@@ -222,6 +230,8 @@ pub struct Weak {
     /// Cut through where the cut runs past them again ([`Trouble::CutAway`]), with less
     /// than half their length left all the way across.
     pub cut_away: usize,
+    /// Whole, but joined to thinner material than that ([`Trouble::Thin`]).
+    pub thin: usize,
 }
 
 /// Where each of `placed` goes on the cut of `regions`, and what is wrong with it if anything; and
@@ -243,6 +253,8 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>,
     let boxes: Vec<Vec<[f64; 4]>> = cut.loops.iter().map(|loops| loops.iter().map(|l| bbox(l)).collect()).collect();
     let walks: Vec<Vec<Walk>> = cut.loops.iter().map(|loops| loops.iter().map(|l| Walk::new(l)).collect()).collect();
     let too_narrow = |width: f64| width < (cut.lift - cut.tool_diameter) / 2.0;
+    let mut hold = Hold { cut, walks: &walks, on: &on, material: None, body: vec![None; cut.loops.iter().map(Vec::len).sum()] };
+    let mut thin = |c: &Centre| !hold.enough(c);
     for s in out.iter_mut().filter(|s| matches!(s.trouble, None | Some(Trouble::Moved(_)))) {
         if s.centres.iter().any(|c| cut.span >= ring_length(&cut.loops[c.shape][c.ring])) {
             s.trouble = Some(Trouble::WholeLoop);
@@ -250,6 +262,8 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>,
             s.trouble = Some(Trouble::Narrow);
         } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c) || lost_to_own(cut, &walks, &on, s.at, c) > MOST_LOST) {
             s.trouble = Some(Trouble::CutAway);
+        } else if s.centres.iter().any(&mut thin) {
+            s.trouble = Some(Trouble::Thin);
         } else if s.trouble.is_none() {
             let joined = s.centres.iter().any(|c| {
                 let ring = &cut.loops[c.shape][c.ring];
@@ -269,11 +283,80 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>,
                     weak.narrow += 1;
                 } else if too_narrow(left_across(cut, &walks, &on, &boxes, &regions[shape], &c)) {
                     weak.cut_away += 1;
+                } else if thin(&c) {
+                    weak.thin += 1;
                 }
             }
         }
     }
     (out, weak)
+}
+
+/// Whether tabs join enough on both sides, looked into only once a tab needs it.
+struct Hold<'a> {
+    cut: &'a Cut<'a>,
+    walks: &'a [Vec<Walk<'a>>],
+    on: &'a [Vec<Vec<f64>>],
+    material: Option<Material<'a>>,
+    /// Whether any tab on each loop holds the widest part of what is inside it, where known.
+    body: Vec<Option<bool>>,
+}
+
+impl Hold<'_> {
+    /// Whether the tab at `c` joins material at least half as wide as it is long on both sides, and
+    /// the tabs on its loop hold more than a lobe of what is inside it.
+    fn enough(&mut self, c: &Centre) -> bool {
+        let (cut, walks, on) = (self.cut, self.walks, self.on);
+        let material = self.material.get_or_insert_with(|| left_standing(cut, walks, on));
+        let own = loop_number(cut, c);
+        let walk = &walks[c.shape][c.ring];
+        if !material.holds(own, &middle_line(cut, walk, nearest_along(walk.ring, c.at).0)) {
+            return false;
+        }
+        *self.body[own].get_or_insert_with(|| {
+            on[c.shape][c.ring].iter().any(|&s| {
+                let line = middle_line(cut, walk, s);
+                material.holds(own, &line) && material.holds_the_body(own, &line)
+            })
+        })
+    }
+}
+
+/// Which loop of the whole cut a tab is on, counted through all the shapes.
+fn loop_number(cut: &Cut, c: &Centre) -> usize {
+    cut.loops[..c.shape].iter().map(Vec::len).sum::<usize>() + c.ring
+}
+
+/// The middle line of the tab at `here` along its loop, from one end of it to the other.
+fn middle_line(cut: &Cut, walk: &Walk, here: f64) -> Vec<P2> {
+    let length = cut.lift - cut.tool_diameter;
+    let n = (length / 0.25).ceil().clamp(8.0, 100.0);
+    (0..=n as usize).map(|k| walk.at(here + length * (k as f64 / n - 0.5))).collect()
+}
+
+/// What the whole cut leaves below the tabs' tops, with every tab in `on` (by where it is along its
+/// loop). A ramped tab's ramps count as cut.
+fn left_standing<'a>(cut: &Cut<'a>, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>]) -> Material<'a> {
+    let half = cut.lift / 2.0;
+    let mut loops = Vec::new();
+    let mut down: Vec<Vec<Down>> =
+        cut.down.iter().zip(cut.beside).map(|(rings, held)| rings.iter().zip(held).map(|(r, h)| (r.as_slice(), h.clone())).collect()).collect();
+    for (shape, rings) in cut.loops.iter().enumerate() {
+        for (i, ring) in rings.iter().enumerate() {
+            let tabs = &on[shape][i];
+            loops.push(Loop { ring, held: tabs.iter().map(|s| (s - half, s + half)).collect(), sheet_outside: cut.sheet_outside });
+            // The passes down lift for the placed ones, which come after the automatic ones.
+            for &s in tabs.iter().skip(cut.automatic[shape][i].len()) {
+                let c = walks[shape][i].at(s);
+                let beside =
+                    down.get_mut(shape).and_then(|l| l.iter_mut().map(|l| (nearest_along(l.0, c), l)).min_by(|x, y| x.0.1.total_cmp(&y.0.1)));
+                if let Some(((s, _), l)) = beside.filter(|b| b.0.1 <= cut.within) {
+                    l.1.push((s - half, s + half));
+                }
+            }
+        }
+    }
+    Material::new(loops, down.into_iter().flatten().collect(), cut.tool_diameter, cut.lift - cut.tool_diameter)
 }
 
 /// A closed loop to be looked up at many places: each point's distance along it.
@@ -557,6 +640,11 @@ pub fn warnings(spots: &[Spot]) -> Vec<String> {
             "hold by less than half their length where the cut turns: move them away from the corner or make the tabs longer",
         ),
         say(
+            which(&|t| *t == Trouble::Thin),
+            "joins material thinner than half its length, which will not hold well: move it to where more is left on both sides of the cut",
+            "join material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut",
+        ),
+        say(
             which(&|t| matches!(t, Trouble::Moved(_))),
             &format!("is made up to {furthest:.1} mm from where it is placed, the nearest the cutter comes"),
             &format!("are made up to {furthest:.1} mm from where they are placed, the nearest the cutter comes"),
@@ -589,7 +677,15 @@ pub(crate) fn weak_warnings(weak: Weak, avoiding: bool) -> Vec<String> {
         };
         format!("{what} again: {instead}")
     });
-    narrow.into_iter().chain(cut_away).collect()
+    let thin = (weak.thin > 0).then(|| {
+        let what = if weak.thin == 1 {
+            "1 automatic tab joins material thinner than half its length".into()
+        } else {
+            format!("{} automatic tabs join material thinner than half their length", weak.thin)
+        };
+        format!("{what}, which will not hold well: {instead} where more is left on both sides of the cut")
+    });
+    narrow.into_iter().chain(cut_away).chain(thin).collect()
 }
 
 /// "placed tab 2", "placed tabs 1, 2 and 5".

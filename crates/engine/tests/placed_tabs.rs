@@ -7,7 +7,7 @@ use carvepath_engine::setup::Setup;
 use carvepath_engine::{P2, Region, Sketch, parse_sketch};
 
 mod common;
-use common::bridge;
+use common::{bridge, slotted};
 
 fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<P2> {
     vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
@@ -393,20 +393,137 @@ fn a_tab_its_own_cut_comes_back_through_is_named() {
         let p = on([50.0, 50.0], [80.0, 70.0]);
         assert_eq!(trouble(&r, &p), [gone; 2]);
         assert!(left(&r, &p).iter().all(|&l| l < 0.5));
-        // Straight across, each side holds up the other's.
+        // Straight across, each side holds up the other's: whole, but they join the part to itself,
+        // with none of the sheet left between them.
         let p = on([10.0, 60.0], [110.0, 60.0]);
-        assert_eq!(trouble(&r, &p), [None; 4]);
+        assert_eq!(trouble(&r, &p), [None, Some(Trouble::Thin), Some(Trouble::Thin), None]);
+        let alone = ProfileParams { placed_tabs: p.placed_tabs[1..3].to_vec(), ..p.clone() };
+        assert_eq!(bridge(&profile(&r, &alone).unwrap(), -7.0, [40.0, 40.0], [8.0, 8.0]), 0.0);
         assert!(left(&r, &p).iter().all(|&l| l > 0.99), "{:?}", left(&r, &p));
-        assert!(profile(&r, &p).unwrap().warnings.is_empty());
+        assert_eq!(
+            profile(&r, &p).unwrap().warnings,
+            [
+                "placed tabs 2 and 3 join material thinner than half their length, which will not hold well: move them to where more is left on both sides of the cut"
+            ]
+        );
     }
-    // Inside a slot, one tab and two across from each other.
+    // Inside a slot, one tab and two across from each other, with no waste left for them to hold.
     let slot = [part(rect(0.0, 0.0, 60.0, 7.0))];
     let p = ProfileParams { side: Side::Inside, placed_tabs: vec![[30.0, 0.0]], ..params() };
     assert_eq!(trouble(&slot, &p), [gone]);
     assert!(left(&slot, &p)[0] < 0.3);
     let p = ProfileParams { placed_tabs: vec![[30.0, 0.0], [30.0, 7.0]], ..p };
-    assert_eq!(trouble(&slot, &p), [None; 2]);
+    assert_eq!(trouble(&slot, &p), [Some(Trouble::Thin); 2]);
     assert!(left(&slot, &p).iter().all(|&l| l > 0.99));
+}
+
+const THIN: Option<Trouble> = Some(Trouble::Thin);
+
+/// The trouble with one placed tab, and what holds by it, measured on the toolpath.
+fn one_tab(outline: Vec<P2>, at: P2, p: ProfileParams, inside: P2) -> (Option<Trouble>, f64) {
+    let (r, p) = ([part(outline)], ProfileParams { placed_tabs: vec![at], ..p });
+    (trouble(&r, &p)[0], bridge(&profile(&r, &p).unwrap(), -7.0, inside, [-12.0, -12.0]))
+}
+
+#[test]
+fn a_tab_on_a_thin_strip_in_a_slot_is_named() {
+    // A quarter-inch cutter goes down both sides: this much less two cutters is left between.
+    for (w, final_pass, named) in [
+        (13.0, 0.0, true),
+        (13.0, 0.5, true),
+        (14.0, 0.0, true),
+        (14.0, 0.5, true),
+        (15.4, 0.0, true),
+        (16.0, 0.0, false),
+        (16.4, 0.5, true),
+        (17.0, 0.5, false),
+        (20.0, 0.0, false),
+        (20.0, 0.5, false),
+    ] {
+        for tab_shape in [TabShape::Flat, TabShape::Ramped] {
+            for direction in [Direction::Climb, Direction::Conventional] {
+                let p = ProfileParams { final_pass, tab_shape, direction, ..quarter_inch() };
+                let (t, wide) = one_tab(slotted(w, 0.0), [30.0 - w / 2.0, 25.0], p, [30.0, 5.0]);
+                let strip = (w - 2.0 * (6.35 + final_pass)).clamp(0.0, 6.0);
+                // A ramped tab holds by some of its ramps too.
+                assert!((wide - strip).abs() < 0.35 || tab_shape == TabShape::Ramped, "{w} wide, {final_pass} final: {wide}, {strip}");
+                assert_eq!(t, named.then_some(Trouble::Thin), "{w} wide, {final_pass} final, {tab_shape:?} {direction:?}: held by {wide}");
+            }
+        }
+    }
+    // Wide where the tab is, but the way out to the sheet is thin.
+    let bulb = |mouth: f64| {
+        let (a, b) = (40.0 - mouth / 2.0, 40.0 + mouth / 2.0);
+        vec![
+            [0.0, 0.0],
+            [80.0, 0.0],
+            [80.0, 70.0],
+            [b, 70.0],
+            [b, 50.0],
+            [60.0, 50.0],
+            [60.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 50.0],
+            [a, 50.0],
+            [a, 70.0],
+            [0.0, 70.0],
+        ]
+    };
+    assert_eq!(one_tab(bulb(14.0), [20.0, 30.0], quarter_inch(), [10.0, 5.0]).0, THIN);
+    assert_eq!(one_tab(bulb(18.0), [20.0, 30.0], quarter_inch(), [10.0, 5.0]).0, None);
+}
+
+#[test]
+fn a_tab_on_a_thin_arm_is_named() {
+    // Inside: the waste in an arm of the opening, as a strip in a slot. Outside: an arm of the part.
+    let arm = |w: f64| vec![[0.0, 0.0], [50.0, 0.0], [50.0, 20.0], [90.0, 20.0], [90.0, 20.0 + w], [50.0, 20.0 + w], [50.0, 60.0], [0.0, 60.0]];
+    for final_pass in [0.0, 0.5] {
+        for (side, w, named) in [(Side::Inside, 14.0, true), (Side::Inside, 20.0, false), (Side::Outside, 2.0, true), (Side::Outside, 8.0, false)] {
+            let (t, wide) = one_tab(arm(w), [70.0, 20.0], ProfileParams { side, final_pass, ..quarter_inch() }, [25.0, 30.0]);
+            assert_eq!(t, named.then_some(Trouble::Thin), "{side:?} {w} wide, {final_pass} final: held by {wide}");
+            assert_eq!(wide < 3.0, named, "{side:?} {w} wide, {final_pass} final: held by {wide}");
+        }
+    }
+    // Two rooms with a thin neck between: a tab on the small one holds the big one by the neck,
+    // unless that has a tab of its own.
+    let rooms = |at: Vec<P2>| {
+        let outline = vec![
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 19.0],
+            [60.0, 19.0],
+            [60.0, 10.0],
+            [80.0, 10.0],
+            [80.0, 30.0],
+            [60.0, 30.0],
+            [60.0, 21.0],
+            [40.0, 21.0],
+            [40.0, 40.0],
+            [0.0, 40.0],
+        ];
+        trouble(&[part(outline)], &ProfileParams { placed_tabs: at, ..quarter_inch() })
+    };
+    assert_eq!(rooms(vec![[80.0, 20.0]]), [THIN]);
+    assert_eq!(rooms(vec![[0.0, 20.0]]), [None]);
+    assert_eq!(rooms(vec![[80.0, 20.0], [0.0, 20.0]]), [None; 2]);
+}
+
+#[test]
+fn a_tab_between_two_parts_is_named_by_what_is_left_between_them() {
+    let r = |gap: f64| [part(rect(0.0, 0.0, 60.0, 60.0)), part(rect(60.0 + gap, 0.0, 120.0 + gap, 60.0))];
+    for final_pass in [0.0, 0.5] {
+        let p = |at: Vec<P2>| ProfileParams { final_pass, placed_tabs: at, ..quarter_inch() };
+        // A strip of the sheet, and enough of it.
+        assert_eq!(trouble(&r(14.0), &p(vec![[60.0, 30.0]])), [THIN]);
+        assert_eq!(trouble(&r(20.0), &p(vec![[60.0, 30.0]])), [None]);
+        // Level with each other, they hold on to the other part.
+        assert_eq!(trouble(&r(14.0), &p(vec![[60.0, 30.0], [74.0, 30.0]])), [None; 2]);
+    }
+    // A small part in the big one's hole holds on to the hole's waste.
+    let hole = vec![[20.0, 20.0], [20.0, 100.0], [100.0, 100.0], [100.0, 20.0]];
+    let nested = [Region { outer: rect(0.0, 0.0, 120.0, 120.0), holes: vec![hole] }, part(rect(45.0, 45.0, 75.0, 75.0))];
+    let p = ProfileParams { placed_tabs: vec![[45.0, 60.0], [20.0, 60.0], [0.0, 60.0]], ..quarter_inch() };
+    assert_eq!(trouble(&nested, &p), [None; 3]);
 }
 
 #[test]

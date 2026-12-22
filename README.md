@@ -258,14 +258,16 @@ cut runs past it again and through it, as down the other side of a narrow notch)
 the view and as a warning on the toolpath. So does a tab at a corner that holds by less than half
 its length: the cut before it and the cut after it come near each other round the corner, and beside
 a square inside one a tab half as long as the cutter is wide can hold nothing at all. Keep the tab's
-end a cutter's width from the corner to have all of it, or make the tabs longer. The warning is
-about the tab, not the material it joins: where two walls are little more than two cutters apart,
-the strip left between them can be thinner than the tab. When a shape moves or changes from under
+end a cutter's width from the corner to have all of it, or make the tabs longer. A tab is
+also marked when the material it joins, on the part or beside it, is thinner than half its length:
+where two walls are little more than two cutters apart, only a sliver is left between them, and tabs
+level with each other across a narrower notch join the part to nothing but itself. Move it to where
+more is left on both sides of the cut. When a shape moves or changes from under
 its tabs, the Toolpaths panel says which are off it, and Redraw and Export refuse the toolpath until
 they are moved or deleted; tabs still on an outline stay where they are.
 
 A Profile's evenly spaced tabs are checked the same way: the toolpath warns when any of them holds by
-less than half its length, at a corner or where the cut runs past it again. **Keep tabs off corners
+less than half its length, at a corner, where the cut runs past it again or on thin material. **Keep tabs off corners
 and curves** in the Profile's form moves them clear where there is room. Turned into placed ones,
 the weak ones show as crosses.
 
