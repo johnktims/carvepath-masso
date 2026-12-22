@@ -7,8 +7,8 @@ drawn again, single tabs added, moved and deleted, save, reopen and redraw, and 
 under its tabs.
 
 Build with `tools/package.sh`. With --baseline-dist (dist/ of exact main) it also checks that a
-design with automatic tabs and no final pass exports byte for byte as main's, and that main's exporter refuses a
-design with placed tabs instead of cutting it without them.
+design with automatic tabs and no final pass, or with placed tabs, exports byte for byte as
+main's.
 """
 import argparse
 import itertools
@@ -407,7 +407,11 @@ with tempfile.TemporaryDirectory() as folder:
             assert new.program("upgraded") == old.program("main"), (shape, how)
             old.run([old.export("back")], src=folder / "back.sc")
             assert old.program("back") == old.program("main"), (shape, how)
-        message = old.run([old.export("refused")], src=placed, fails="")
-        print("main's designs export byte for byte the same, and go back to main; main's exporter refuses placed tabs:",
-              message.strip().splitlines()[0][:200])
+        for shape, final in itertools.product(("flat", "ramped"), (0, 0.5)):
+            design = folder / f"placed{next(count)}.sc"
+            old.run(setup(old) + two(old) + [profile(old, tab_shape=shape, final_pass=final)] + across(old) + [tabs(old, line=picks()), old.export("main")],
+                    save=design)
+            new.run([new.export("upgraded")], src=design)
+            assert new.program("upgraded") == old.program("main"), (shape, final)
+        print("main's designs without a final pass, and with placed tabs, export byte for byte the same")
 print("Profile Tabs: ok")
