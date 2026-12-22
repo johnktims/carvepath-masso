@@ -395,8 +395,47 @@ with tempfile.TemporaryDirectory() as folder:
                     f"{w}x{h} {side} {way} {shape}, final pass {final}, {what}, {off} mm off the last loop: {len(runs)} of {n} tabs, {level:.1f} mm held"
     print("automatic tabs are whole on the way down and on the final pass, in drawing and program")
 
-    if args.baseline_dist:
-        old = Host(args.baseline_dist, folder / "old")
+    # ---- An automatic tab in an inside corner holds by little or nothing, and that is said; moved
+    # off it, or mid-edge to begin with, it holds its whole length and nothing is said.
+    old = Host(args.baseline_dist, folder / "old") if args.baseline_dist else None
+    said = re.compile(r"automatic tabs? holds? by less than half")
+    for (w, h, n, avoid, bad), length, final, way in itertools.product(
+            ((40, 30, 1, False, True), (60, 40, 1, False, True), (40, 30, 1, True, False), (60, 40, 1, True, False), (60, 40, 2, False, False)),
+            (3, 6), (0, 0.5), ("climb", "conventional")):
+        what = f"{w}x{h}, {n} tab(s) {length} long, avoid corners {avoid}, final pass {final}, {way}"
+        steps = lambda host: (setup(host) + sketch(host, "Parts", rect(host, [20, 20], [20 + w, 20 + h]))
+                              + [profile(host, count=1, side="inside", tabs=n, tab_avoid_corners=avoid, tab_length=length, final_pass=final, direction=way),
+                                 host.step("sketch.inspect", sketch="Cut toolpath"), host.export("weak")])
+        out = new.run(steps(new))
+        assert bool(said.search(new.program("weak"))) == bool(said.search(json.dumps(out[-3]))) == bad, (what, out[-3])
+        d, widths = TOOL / 2, []
+        corners = [(20 + d, 20 + d), (20 + w - d, 20 + d), (20 + w - d, 20 + h - d), (20 + d, 20 + h - d)]
+        loop = [q for a, b in zip(corners, corners[1:] + corners[:1]) for q in split(a, b)[:-1]]
+        for cut in (cut_by(new.program("weak")), drawn(out[-2], arrows=False)):
+            deep = {(round(x, 3), round(y, 3)) for x, y, z in cut if z < THICK - DEPTH - 0.01}
+            cells = {(round(x * 10) + i, round(y * 10) + j) for x, y in deep for i in (-1, 0, 1) for j in (-1, 0, 1)}
+            up = [(round(x * 10), round(y * 10)) not in cells for x, y in loop]
+            starts = [i for i in range(len(up)) if up[i] and not up[i - 1]]
+            assert len(starts) == n, (what, len(starts))
+            for i in starts:
+                run = next(k for k in range(len(up)) if not up[(i + k) % len(up)])
+                # The cut before the tab and after it, by which end of it is nearer.
+                a, b = loop[i], loop[(i + run) % len(up)]
+                near = [q for q in deep if min(math.dist(q, a), math.dist(q, b)) < 8]
+                before = [q for q in near if math.dist(q, a) < math.dist(q, b)]
+                after = [q for q in near if math.dist(q, a) >= math.dist(q, b)]
+                widths.append(max(0, min(math.dist(p, q) for p in before for q in after) - TOOL))
+        # A final pass takes a little off each end mid-edge too.
+        assert all(x < length / 2 if bad else x > length - 0.7 for x in widths), (what, widths)
+        assert max(widths[:n]) - max(widths[n:]) < 0.25, (what, widths)
+        print(f"  {what}: holds {min(widths):.2f} mm{', warned' if bad else ''}")
+        if old:
+            old.run(steps(old))
+            moves = lambda host: [x for x in host.program("weak").splitlines() if not x.startswith("(")]
+            assert moves(old) == moves(new) and not said.search(old.program("weak")), what
+    print("automatic tabs in an inside corner are warned of; ones clear of it hold and are not")
+
+    if old:
         for shape, how in itertools.product(("flat", "ramped"), (
                 dict(tabs=3), dict(tab_placement="spacing", tab_spacing=40), dict(tabs=0), dict(tabs=0, final_pass=0.5))):
             design = folder / f"main{next(count)}.sc"

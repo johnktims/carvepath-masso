@@ -3,6 +3,9 @@
 use carvepath_engine::ops::*;
 use carvepath_engine::{P2, Region};
 
+mod common;
+use common::bridge;
+
 const TOP: f64 = -7.0;
 
 fn part(outer: Vec<P2>) -> Region {
@@ -121,7 +124,8 @@ fn the_reported_inside_cut_keeps_its_one_tab_on_every_pass() {
         for tab_shape in [TabShape::Flat, TabShape::Ramped] {
             let p = ProfileParams { side: Side::Inside, tabs: 1, final_pass: 0.5, ramp_angle_deg, tab_shape, ..params() };
             let op = profile(&r, &p).unwrap();
-            assert!(op.warnings.is_empty(), "{:?}", op.warnings);
+            // Whole, but in the corner, where it holds by little.
+            assert!(op.warnings.len() == 1 && op.warnings[0].contains("where the cut turns"), "{:?}", op.warnings);
             let deep: Vec<&Pass> = op.passes.iter().filter(|q| is_deep(q)).collect();
             assert_eq!(deep.len(), 3, "two passes down and the final one");
             for (i, pass) in deep.iter().enumerate() {
@@ -235,6 +239,111 @@ fn a_hole_and_its_outline_keep_their_own_tabs_and_placed_ones() {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Four-sided outlines, no two alike: the one tab, half way round the cut, comes in a corner, near
+/// one or mid-edge.
+fn four_sided() -> Vec<Vec<P2>> {
+    let mut out = vec![rect(40.0, 30.0), rect(60.0, 40.0)];
+    for a in [0.0, 6.0, 12.0, 18.0, 24.0] {
+        for b in [0.0, 5.0, 10.0, 20.0] {
+            out.push(vec![[0.0, 0.0], [50.0, 0.0], [50.0, 28.0 + a], [b, 34.0]]);
+        }
+    }
+    out
+}
+
+#[test]
+fn an_automatic_tab_that_holds_by_little_is_warned_of() {
+    let (mut named, mut quiet, mut wrong) = (0, 0, Vec::new());
+    for outline in four_sided() {
+        let r = [part(outline)];
+        for (side, tab_avoid_corners, direction) in [
+            (Side::Inside, false, Direction::Climb),
+            (Side::Inside, false, Direction::Conventional),
+            (Side::Inside, true, Direction::Climb),
+            (Side::Outside, false, Direction::Climb),
+        ] {
+            for tab_length in [1.5, 3.0, 6.0, 10.0] {
+                for final_pass in [0.0, 0.5] {
+                    let p = ProfileParams { side, tabs: 1, tab_avoid_corners, direction, tab_length, final_pass, ..params() };
+                    let op = profile(&r, &p).unwrap();
+                    let wide = bridge(&op, TOP, [22.0, 15.0], [-12.0, -12.0]);
+                    let told = !op.warnings.is_empty();
+                    if told {
+                        named += 1
+                    } else {
+                        quiet += 1
+                    }
+                    if if told { wide > tab_length * 0.5 + 0.35 } else { wide < tab_length * 0.5 - 0.35 } {
+                        wrong.push(format!(
+                            "{side:?} {direction:?} {:?} {tab_length} tab, {final_pass} final, avoid {tab_avoid_corners}: held by {wide:.2}, {:?}",
+                            r[0].outer, op.warnings
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong of {}: {wrong:#?}", wrong.len(), named + quiet);
+    assert!(named > 50 && quiet > 50, "{named} {quiet}");
+}
+
+#[test]
+fn an_automatic_tab_the_cut_comes_back_through_is_warned_of() {
+    let said = |r: &[Region], p: &ProfileParams| profile(r, p).unwrap().warnings;
+    // Two parts beside each other, their tabs not level: hardly further apart than the cutter is
+    // wide, each one's cut goes through the other's tab between them.
+    let beside = |apart: f64| {
+        let right = [[0.0, 0.0], [60.0, 0.0], [60.0, 80.0], [0.0, 80.0]].map(|q: P2| [q[0] + 60.0 + apart, q[1]]);
+        [part(rect(60.0, 50.0)), part(right.to_vec())]
+    };
+    for final_pass in [0.0, 0.5] {
+        let p = ProfileParams { tabs: 4, tab_avoid_corners: true, final_pass, ..params() };
+        assert_eq!(
+            said(&beside(7.0), &p),
+            ["2 automatic tabs are cut into where the cut runs past them again: place tabs yourself with Profile Tabs"]
+        );
+        // Clear of each other.
+        assert!(said(&beside(20.0), &p).is_empty());
+    }
+}
+
+#[test]
+fn what_is_said_of_weak_automatic_tabs() {
+    let r = [part(rect(40.0, 30.0)), part(rect(40.0, 30.0).iter().map(|q| [q[0] + 100.0, q[1]]).collect())];
+    let p = ProfileParams { side: Side::Inside, tabs: 1, tab_length: 3.0, ..params() };
+    let rest = "make the tabs longer or place tabs yourself with Profile Tabs";
+    assert_eq!(
+        profile(&r, &p).unwrap().warnings,
+        [format!("2 automatic tabs hold by less than half their length where the cut turns: turn on Keep tabs off corners and curves, {rest}")]
+    );
+    let off = ProfileParams { tab_avoid_corners: true, ..p.clone() };
+    assert!(profile(&r, &off).unwrap().warnings.is_empty(), "moved off the corner");
+    // No straight stretch in reach: they stay where they are, which turning it on can't help.
+    let crowded = ProfileParams { tabs: 9, ..off };
+    let said = profile(&r[..1], &crowded).unwrap().warnings;
+    assert!(said.iter().any(|w| w.contains("where the cut turns: try fewer or longer tabs, or ")), "{said:?}");
+}
+
+#[test]
+fn automatic_tabs_turned_into_placed_ones_stay_where_they_were() {
+    let lopsided = [part(vec![[0.0, 0.0], [70.0, 0.0], [70.0, 28.0], [12.0, 45.0]])];
+    for side in [Side::Inside, Side::Outside] {
+        for direction in [Direction::Climb, Direction::Conventional] {
+            for final_pass in [0.0, 0.5] {
+                let p = ProfileParams { side, direction, final_pass, tabs: 3, tab_avoid_corners: true, ..params() };
+                let placed = ProfileParams { tabs: 0, placed_tabs: automatic_tabs(&lopsided, &p), ..p.clone() };
+                let up = |p: &ProfileParams| -> Vec<P2> {
+                    let op = profile(&lopsided, p).unwrap();
+                    op.passes.last().unwrap().moves.iter().filter(|m| (m.to[2] - TOP).abs() < 1e-6).map(|m| [m.to[0], m.to[1]]).collect()
+                };
+                let (a, b) = (up(&p), up(&placed));
+                let stray = |a: &[P2], b: &[P2]| a.iter().map(|&q| b.iter().map(|&o| gap(q, o)).fold(f64::MAX, f64::min)).fold(0.0, f64::max);
+                assert!(!a.is_empty() && stray(&a, &b) < 0.05 && stray(&b, &a) < 0.05, "{side:?} {direction:?} {final_pass}: {a:.2?} for {b:.2?}");
             }
         }
     }

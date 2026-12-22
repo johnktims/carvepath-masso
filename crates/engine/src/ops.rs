@@ -744,21 +744,61 @@ pub fn tab_spots(regions: &[Region], p: &ProfileParams) -> Vec<crate::placed_tab
     if p.placed_tabs.is_empty() {
         return Vec::new();
     }
+    let cuts: Vec<ShapeCut> = regions.iter().map(|r| ShapeCut::of(r, p)).collect();
+    check_tabs(regions, p, &cuts).0
+}
+
+/// One shape's loops in a Profile, and its automatic tabs on them.
+struct ShapeCut {
+    /// The outline cut last, each loop with whether the material is inside it.
+    finals: Vec<(Vec<P2>, bool)>,
+    /// The automatic tabs on each loop of it.
+    tabs: Vec<Vec<P2>>,
+    /// The outline the passes down follow: `final_pass` further out, or the same.
+    rough: Vec<(Vec<P2>, bool)>,
+    /// The loops of `rough` in the direction they are cut.
+    down: Vec<Vec<P2>>,
+    /// With a final pass, the stretches of `down` lifted beside the automatic tabs.
+    beside: Vec<Vec<(f64, f64)>>,
+}
+
+impl ShapeCut {
+    fn of(region: &Region, p: &ProfileParams) -> ShapeCut {
+        let plan = TabPlan::of(p);
+        let (d, last) = (side_offset(p), if p.side == Side::On { 0.0 } else { p.final_pass });
+        let finals = side_loops(region, p.side, d, p.step);
+        let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
+        let down: Vec<Vec<P2>> = rough.iter().map(|(ring, inside)| orient(ring.clone(), *inside, p.direction)).collect();
+        // Spaced from a loop's first point, which turning it round changes: without a final pass
+        // they are spaced along the loop as it is cut.
+        let tabs: Vec<Vec<P2>> = if last > 0.0 {
+            finals.iter().map(|(ring, _)| plan.even(ring, p)).collect()
+        } else {
+            down.iter().map(|ring| plan.even(ring, p)).collect()
+        };
+        let beside = if last > 0.0 {
+            intervals_beside(&finals, &tabs, &down, plan.lift, p.tool.radius(), 6.0 * last + p.step)
+        } else {
+            vec![Vec::new(); down.len()]
+        };
+        ShapeCut { finals, tabs, rough, down, beside }
+    }
+}
+
+/// Where the placed tabs go, as [`tab_spots`], and the automatic tabs that hold by too little.
+fn check_tabs(regions: &[Region], p: &ProfileParams, cuts: &[ShapeCut]) -> (Vec<crate::placed_tabs::Spot>, crate::placed_tabs::Weak) {
     let plan = TabPlan::of(p);
     let d = side_offset(p);
-    let loops: Vec<Vec<Vec<P2>>> =
-        regions.iter().map(|r| side_loops(r, p.side, d, p.step).into_iter().map(|(ring, _)| ring).collect::<Vec<_>>()).collect();
     let last = if p.side == Side::On { 0.0 } else { p.final_pass };
-    let down: Vec<Vec<Vec<P2>>> = if last > 0.0 {
-        regions.iter().map(|r| side_loops(r, p.side, d + last, p.step).into_iter().map(|(ring, _)| ring).collect()).collect()
-    } else {
-        Vec::new()
-    };
-    let automatic: Vec<Vec<Vec<P2>>> = loops.iter().map(|l| l.iter().map(|ring| plan.even(ring, p)).collect()).collect();
+    let loops: Vec<Vec<Vec<P2>>> = cuts.iter().map(|c| c.finals.iter().map(|(ring, _)| ring.clone()).collect()).collect();
+    let automatic: Vec<Vec<Vec<P2>>> = cuts.iter().map(|c| c.tabs.clone()).collect();
+    let down: Vec<Vec<Vec<P2>>> = if last > 0.0 { cuts.iter().map(|c| c.down.clone()).collect() } else { Vec::new() };
+    let beside: Vec<Vec<Vec<(f64, f64)>>> = cuts.iter().map(|c| c.beside.clone()).collect();
     let cut = crate::placed_tabs::Cut {
         loops: &loops,
         down: &down,
         automatic: &automatic,
+        beside: &beside,
         offset: if p.side == Side::Inside { -d } else { d },
         lift: plan.lift,
         span: plan.span,
@@ -768,10 +808,13 @@ pub fn tab_spots(regions: &[Region], p: &ProfileParams) -> Vec<crate::placed_tab
     crate::placed_tabs::spots(regions, &p.placed_tabs, &cut)
 }
 
-/// The placed tabs on the cut. One no longer on an outline is refused: without it the part would
-/// be cut free where a tab was counted on.
-fn place_tabs(regions: &[Region], p: &ProfileParams) -> Result<Vec<crate::placed_tabs::Spot>, Error> {
-    let spots = tab_spots(regions, p);
+/// The placed tabs on the cut, and the weak automatic ones. A placed tab no longer on an outline is
+/// refused: without it the part would be cut free where a tab was counted on.
+fn place_tabs(regions: &[Region], p: &ProfileParams, cuts: &[ShapeCut]) -> Result<(Vec<crate::placed_tabs::Spot>, crate::placed_tabs::Weak), Error> {
+    if p.tabs == 0 && p.tab_spacing <= 0.0 && p.placed_tabs.is_empty() {
+        return Ok(Default::default());
+    }
+    let (spots, weak) = check_tabs(regions, p, cuts);
     let stale: Vec<usize> =
         spots.iter().enumerate().filter(|(_, s)| s.trouble == Some(crate::placed_tabs::Trouble::Stale)).map(|(i, _)| i + 1).collect();
     if !stale.is_empty() {
@@ -782,17 +825,15 @@ fn place_tabs(regions: &[Region], p: &ProfileParams) -> Result<Vec<crate::placed
             if stale.len() == 1 { "it" } else { "them" }
         ));
     }
-    Ok(spots)
+    Ok((spots, weak))
 }
 
 /// Where a Profile's automatic tabs are, as points on the outlines, to place them one by one.
 pub fn automatic_tabs(regions: &[Region], p: &ProfileParams) -> Vec<P2> {
-    let plan = TabPlan::of(p);
     regions
         .iter()
         .flat_map(|region| {
-            let loops = side_loops(region, p.side, side_offset(p), p.step);
-            let centres: Vec<P2> = loops.iter().flat_map(|(ring, _)| plan.even(ring, p)).collect();
+            let centres: Vec<P2> = ShapeCut::of(region, p).tabs.concat();
             centres
                 .into_iter()
                 .filter_map(|c| crate::placed_tabs::nearest_outline(std::slice::from_ref(region), c))
@@ -824,18 +865,17 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     if last > 0.0 && last >= p.tool.radius() {
         return err("profile: the final pass must be less than the tool's radius");
     }
-    let d = side_offset(p);
     let depths = pass_depths(p.depth, p.tool.pass_depth);
     let plan = TabPlan::of(p);
     let (tab_top, lift, slope, span) = (plan.top, plan.lift, plan.slope, plan.span);
     let wanted = |perimeter: f64| plan.wanted(perimeter, p);
     let fit = |perimeter: f64| plan.fit(perimeter, p);
-    let even_tabs = |ring: &[P2]| plan.even(ring, p);
     let with_tabs = |pts: Vec<[f64; 3]>, perimeter: f64, intervals: &[(f64, f64)]| match p.tab_shape {
         TabShape::Flat => apply_tabs(&pts, perimeter, intervals, tab_top),
         TabShape::Ramped => apply_ramped_tabs(&pts, perimeter, intervals, tab_top, slope),
     };
-    let placed = place_tabs(regions, p)?;
+    let cuts: Vec<ShapeCut> = regions.iter().map(|r| ShapeCut::of(r, p)).collect();
+    let (placed, weak) = place_tabs(regions, p, &cuts)?;
     // Loops with fewer tabs than asked (and the fewest any got), and loops with none.
     let (mut fewer, mut fewest, mut bare) = (0, usize::MAX, 0);
     // Each outline is cut to full depth before the next, a shape's holes before its outline.
@@ -845,11 +885,9 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     let mut passes = Vec::new();
     // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
     let mut uncut = 0;
-    for (r, region) in regions.iter().enumerate() {
+    for (r, (region, cut)) in regions.iter().zip(cuts).enumerate() {
         let before = passes.len();
-        let finals = side_loops(region, p.side, d, p.step);
-        // The automatic tabs on each loop of the final outline.
-        let tabs: Vec<Vec<P2>> = finals.iter().map(|(ring, _)| even_tabs(ring)).collect();
+        let ShapeCut { finals, tabs, rough, down, beside: mut tabs_down } = cut;
         for (ring, _) in &finals {
             let perimeter = ring_length(ring);
             match (wanted(perimeter), fit(perimeter)) {
@@ -858,7 +896,6 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
                 _ => {}
             }
         }
-        let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
         // The tabs placed on this shape, on the final outline's loops and on the passes down.
         let placed_on =
             |l: usize| -> Vec<P2> { placed.iter().flat_map(|s| &s.centres).filter(|c| (c.shape, c.ring) == (r, l)).map(|c| c.at).collect() };
@@ -884,19 +921,13 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
             rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
         };
         let (rough_nest, final_nest) = (nest(&rough), nest(&finals));
-        let rough: Vec<Vec<P2>> = rough.into_iter().map(|(ring, material_inside)| orient(ring, material_inside, p.direction)).collect();
-        let mut tabs_down = if last > 0.0 {
-            intervals_beside(&finals, &tabs, &rough, lift, p.tool.radius(), 6.0 * last + p.step)
-        } else {
-            vec![Vec::new(); rough.len()]
-        };
         let mut levels: Vec<usize> = rough_nest.iter().chain(&final_nest).copied().collect();
         levels.sort_unstable_by(|a, b| b.cmp(a));
         levels.dedup();
         for level in levels {
-            for (l, (ring, _)) in rough.iter().zip(&rough_nest).enumerate().filter(|(_, (_, n))| **n == level) {
+            for (l, (ring, _)) in down.iter().zip(&rough_nest).enumerate().filter(|(_, (_, n))| **n == level) {
                 let perimeter = ring_length(ring);
-                let mut intervals = if last > 0.0 { std::mem::take(&mut tabs_down[l]) } else { tab_intervals(ring, &even_tabs(ring), 1e-6, lift) };
+                let mut intervals = if last > 0.0 { std::mem::take(&mut tabs_down[l]) } else { tab_intervals(ring, &tabs[l], 1e-6, lift) };
                 intervals.extend(intervals_once_round(ring, &placed_down[l], lift));
                 let mut prev = 0.0;
                 for &depth in &depths {
@@ -933,6 +964,7 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         let had = if fewer == 1 { "1 shape has".to_string() } else { format!("{fewer} shapes have") };
         warnings.push(format!("{had} room for fewer tabs than asked, as few as {fewest}"));
     }
+    warnings.extend(crate::placed_tabs::weak_warnings(weak, p.tab_avoid_corners));
     warnings.extend(crate::placed_tabs::warnings(&placed));
     Ok(Operation { name: "Profile".into(), tool: p.tool.clone(), passes, dwell_s: 0.0, warnings })
 }

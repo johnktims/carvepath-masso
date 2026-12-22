@@ -6,6 +6,13 @@ from this repository and released together.
 
 ## Unreleased
 
+- Added: a Profile warns when its automatic tabs hold by less than half their length, as placed ones
+  do. An evenly spaced tab can land in an inside corner, where the cut either side of it leaves
+  little or nothing of a short one (a 3 mm tab in the corner of a 60 x 40 mm inside cut, 6.35 mm
+  cutter: about 0.3 mm), or where the cut runs past it again. The warning is on the toolpath and in
+  the file's comments; no move changes. **Keep tabs off corners and curves** avoids most of them.
+- Fixed: turning automatic tabs into placed ones could shift them when the Profile had no final pass.
+  A placed tab's warning that it runs into an automatic one went by the same shifted places.
 - Fixed: a Profile's automatic tabs were missing or too short on some passes when it had a final
   pass. A tab at an inside corner could be cut away on the way down (a 40 x 30 mm inside cut with
   one tab, not moved off corners, and a 0.5 mm final pass had none left), and one near where the

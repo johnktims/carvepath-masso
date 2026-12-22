@@ -264,6 +264,11 @@ the strip left between them can be thinner than the tab. When a shape moves or c
 its tabs, the Toolpaths panel says which are off it, and Redraw and Export refuse the toolpath until
 they are moved or deleted; tabs still on an outline stay where they are.
 
+A Profile's evenly spaced tabs are checked the same way: the toolpath warns when any of them holds by
+less than half its length, at a corner or where the cut runs past it again. **Keep tabs off corners
+and curves** in the Profile's form moves them clear where there is room. Turned into placed ones,
+the weak ones show as crosses.
+
 SolidCraft 0.68 gives plugins no way to draw or drag in the view, which is why the line is a sketch
 line you pick and a tab is moved by a point or by numbers. The preview shows up to 60 tabs.
 An earlier Carvepath or exporter refuses a design with placed tabs, rather than cut it without them.
