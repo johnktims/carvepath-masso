@@ -173,6 +173,8 @@ pub(crate) struct Cut<'a> {
     pub down: &'a [Vec<Vec<P2>>],
     /// The automatic tabs' centres on each of those loops.
     pub automatic: &'a [Vec<Vec<P2>>],
+    /// The stretches of each `down` loop held up beside the automatic tabs, along it.
+    pub beside: &'a [Vec<Vec<(f64, f64)>>],
     /// From the outline to the tool's centre, mm: away from the shape, or into it (negative).
     pub offset: f64,
     /// The stretch of cut held up for a tab, and with a ramped tab's ramps, mm.
@@ -212,8 +214,19 @@ fn facing(ring: &[P2], hole: bool, s: f64, outwards: bool) -> (P2, f64) {
     (n, reach)
 }
 
-/// Where each of `placed` goes on the cut of `regions`, and what is wrong with it if anything.
-pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> Vec<Spot> {
+/// How many of a Profile's automatic tabs hold by too little.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Weak {
+    /// By less than half their length, where the cut turns beside them ([`Trouble::Narrow`]).
+    pub narrow: usize,
+    /// Cut through where the cut runs past them again ([`Trouble::CutAway`]), with less
+    /// than half their length left all the way across.
+    pub cut_away: usize,
+}
+
+/// Where each of `placed` goes on the cut of `regions`, and what is wrong with it if anything; and
+/// the automatic tabs that hold by too little.
+pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> (Vec<Spot>, Weak) {
     let mut out: Vec<Spot> = placed.iter().map(|&at| spot(regions, at, cut)).collect();
     // Tabs on the same loop, by where they are along it.
     let mut on: Vec<Vec<Vec<f64>>> = cut
@@ -228,12 +241,14 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> Vec<Spot> {
         }
     }
     let boxes: Vec<Vec<[f64; 4]>> = cut.loops.iter().map(|loops| loops.iter().map(|l| bbox(l)).collect()).collect();
+    let walks: Vec<Vec<Walk>> = cut.loops.iter().map(|loops| loops.iter().map(|l| Walk::new(l)).collect()).collect();
+    let too_narrow = |width: f64| width < (cut.lift - cut.tool_diameter) / 2.0;
     for s in out.iter_mut().filter(|s| matches!(s.trouble, None | Some(Trouble::Moved(_)))) {
         if s.centres.iter().any(|c| cut.span >= ring_length(&cut.loops[c.shape][c.ring])) {
             s.trouble = Some(Trouble::WholeLoop);
-        } else if s.centres.iter().any(|c| neck(cut, &on, c) < (cut.lift - cut.tool_diameter) / 2.0) {
+        } else if s.centres.iter().any(|c| too_narrow(neck(cut, &walks, &on, c, false))) {
             s.trouble = Some(Trouble::Narrow);
-        } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c) || lost_to_own(cut, &on, s.at, c) > MOST_LOST) {
+        } else if s.centres.iter().any(|c| cut_away(cut, &on, &boxes, c) || lost_to_own(cut, &walks, &on, s.at, c) > MOST_LOST) {
             s.trouble = Some(Trouble::CutAway);
         } else if s.trouble.is_none() {
             let joined = s.centres.iter().any(|c| {
@@ -244,7 +259,56 @@ pub(crate) fn spots(regions: &[Region], placed: &[P2], cut: &Cut) -> Vec<Spot> {
             s.trouble = joined.then_some(Trouble::Joined);
         }
     }
-    out
+    let mut weak = Weak::default();
+    for (shape, loops) in cut.automatic.iter().enumerate() {
+        for (ring, centres) in loops.iter().enumerate() {
+            for &at in centres {
+                let walk = &walks[shape][ring];
+                let c = Centre { shape, ring, at, along: walk.direction(nearest_along(walk.ring, at).0) };
+                if too_narrow(neck(cut, &walks, &on, &c, true)) {
+                    weak.narrow += 1;
+                } else if too_narrow(left_across(cut, &walks, &on, &boxes, &regions[shape], &c)) {
+                    weak.cut_away += 1;
+                }
+            }
+        }
+    }
+    (out, weak)
+}
+
+/// A closed loop to be looked up at many places: each point's distance along it.
+struct Walk<'a> {
+    ring: &'a [P2],
+    /// One more than the points: the last is the loop's length.
+    along: Vec<f64>,
+}
+
+impl Walk<'_> {
+    fn new(ring: &[P2]) -> Walk<'_> {
+        let mut along = vec![0.0; ring.len() + 1];
+        for i in 0..ring.len() {
+            along[i + 1] = along[i] + dist(ring[i], ring[(i + 1) % ring.len()]);
+        }
+        Walk { ring, along }
+    }
+    fn length(&self) -> f64 {
+        self.along[self.ring.len()]
+    }
+    /// The point `s` along the loop, on whichever lap.
+    fn at(&self, s: f64) -> P2 {
+        let s = s.rem_euclid(self.length());
+        let i = self.along.partition_point(|&a| a <= s).clamp(1, self.ring.len()) - 1;
+        let (a, b) = (self.ring[i], self.ring[(i + 1) % self.ring.len()]);
+        let l = self.along[i + 1] - self.along[i];
+        let t = if l > 0.0 { ((s - self.along[i]) / l).min(1.0) } else { 0.0 };
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+    /// Which way the loop runs there.
+    fn direction(&self, s: f64) -> P2 {
+        let (p, q) = (self.at(s - 0.1), self.at(s + 0.1));
+        let m = dist(p, q).max(1e-12);
+        [(q[0] - p[0]) / m, (q[1] - p[1]) / m]
+    }
 }
 
 fn spot(regions: &[Region], at: P2, cut: &Cut) -> Spot {
@@ -263,7 +327,7 @@ fn spot(regions: &[Region], at: P2, cut: &Cut) -> Spot {
                 .enumerate()
                 .map(|(l, ring)| {
                     let (s, d) = nearest_along(ring, wanted);
-                    (Centre { shape: r, ring: l, at: point_at(ring, s), along: direction(ring, s) }, d)
+                    (Centre { shape: r, ring: l, at: point_at(ring, s), along: Walk::new(ring).direction(s) }, d)
                 })
                 .min_by(|x, y| x.1.total_cmp(&y.1));
             match near {
@@ -290,86 +354,88 @@ fn bbox(l: &[P2]) -> [f64; 4] {
     l.iter().fold([f64::MAX, f64::MAX, f64::MIN, f64::MIN], |b, q| [b[0].min(q[0]), b[1].min(q[1]), b[2].max(q[0]), b[3].max(q[1])])
 }
 
-/// Which way `ring` runs at `s` along it.
-fn direction(ring: &[P2], s: f64) -> P2 {
-    let l = ring_length(ring);
-    let (p, q) = (point_at(ring, (s - 0.1).rem_euclid(l)), point_at(ring, (s + 0.1).rem_euclid(l)));
-    let m = dist(p, q).max(1e-12);
-    [(q[0] - p[0]) / m, (q[1] - p[1]) / m]
-}
-
 /// Whether another loop, where it is at full depth, cuts into the tab at `own`.
 fn cut_away(cut: &Cut, on: &[Vec<Vec<f64>>], boxes: &[Vec<[f64; 4]>], own: &Centre) -> bool {
+    others_through(cut, on, boxes, own).next().is_some()
+}
+
+/// The places where another loop is at full depth and cuts into the tab at `own`.
+fn others_through<'a>(cut: &'a Cut, on: &'a [Vec<Vec<f64>>], boxes: &'a [Vec<[f64; 4]>], own: &'a Centre) -> impl Iterator<Item = P2> + 'a {
     const SLACK: f64 = 0.1;
     let (c, t) = (own.at, own.along);
     // The tab: its length along the cut, the cutter's width across it.
     let along = cut.lift / 2.0 - SLACK;
     let across = cut.tool_diameter + cut.last - SLACK;
     let reach = along.max(0.0).hypot(across);
-    for (r, loops) in cut.loops.iter().enumerate() {
-        for (i, other) in loops.iter().enumerate() {
-            let b = boxes[r][i];
-            if (r, i) == (own.shape, own.ring) || c[0] < b[0] - reach || c[0] > b[2] + reach || c[1] < b[1] - reach || c[1] > b[3] + reach {
-                continue;
-            }
-            let perimeter = ring_length(other);
-            let mut s = 0.0;
-            for k in 0..other.len() {
-                let (a, b) = (other[k], other[(k + 1) % other.len()]);
-                let seg = dist(a, b);
-                // Long straight moves are looked at every half millimetre.
-                let steps = (seg / 0.5).ceil().max(1.0) as usize;
-                for j in 0..steps {
-                    let f = j as f64 / steps as f64;
-                    let v = [a[0] + (b[0] - a[0]) * f - c[0], a[1] + (b[1] - a[1]) * f - c[1]];
-                    let inside = (v[0] * t[0] + v[1] * t[1]).abs() < along && (v[0] * t[1] - v[1] * t[0]).abs() < across;
-                    if inside && !on[r][i].iter().any(|&o| arc_between(o, s + seg * f, perimeter) <= cut.lift / 2.0 + 1e-6) {
-                        return true;
-                    }
-                }
-                s += seg;
-            }
-        }
-    }
-    false
+    let loops = cut.loops.iter().enumerate().flat_map(|(r, loops)| loops.iter().enumerate().map(move |(i, other)| (r, i, other)));
+    let near = loops.filter(move |&(r, i, _)| {
+        let b = boxes[r][i];
+        (r, i) != (own.shape, own.ring) && c[0] >= b[0] - reach && c[0] <= b[2] + reach && c[1] >= b[1] - reach && c[1] <= b[3] + reach
+    });
+    near.flat_map(move |(r, i, other)| {
+        let perimeter = ring_length(other);
+        let starts = other.iter().enumerate().scan(0.0, move |s, (k, &a)| {
+            let b = other[(k + 1) % other.len()];
+            let from = *s;
+            *s += dist(a, b);
+            Some((from, a, b))
+        });
+        starts.flat_map(move |(s, a, b)| {
+            let seg = dist(a, b);
+            // Long straight moves are looked at every half millimetre.
+            let steps = (seg / 0.5).ceil().max(1.0) as usize;
+            (0..steps).filter_map(move |j| {
+                let f = j as f64 / steps as f64;
+                let q = [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f];
+                let v = [q[0] - c[0], q[1] - c[1]];
+                let inside = (v[0] * t[0] + v[1] * t[1]).abs() < along && (v[0] * t[1] - v[1] * t[0]).abs() < across;
+                let held = || on[r][i].iter().any(|&o| arc_between(o, s + seg * f, perimeter) <= cut.lift / 2.0 + 1e-6);
+                (inside && !held()).then_some(q)
+            })
+        })
+    })
 }
 
 /// How wide the tab at `own` is where it is narrowest: from the end of the cut before it to the
 /// start of the cut after it, less the cutter. On a straight cut that is its length; round a
 /// corner the two ends come nearer each other, and can leave nothing between them.
-fn neck(cut: &Cut, on: &[Vec<Vec<f64>>], own: &Centre) -> f64 {
+fn neck(cut: &Cut, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>], own: &Centre, automatic: bool) -> f64 {
     const STEP: f64 = 0.25;
-    let ring = &cut.loops[own.shape][own.ring];
+    let half = cut.lift / 2.0;
+    let walk = &walks[own.shape][own.ring];
     let tabs = &on[own.shape][own.ring];
     // The cut either side of the tab, on its own loop and on the passes down beside it.
     let mut sides: [Vec<P2>; 2] = Default::default();
-    let mut look = |ring: &[P2], here: f64, tabs: &[f64]| {
-        let perimeter = ring_length(ring);
+    // From the ends of the stretch held up for the tab, where nothing else is held up.
+    let mut look = |walk: &Walk, ends: [f64; 2], turned: bool, held: &dyn Fn(f64) -> bool| {
         // As far as a cut coming back round the end of a notch can reach the tab, but not round
         // a small loop to its other side.
-        let far = cut.lift.min((perimeter - cut.lift) / 4.0).max(0.0);
-        for (side, way) in sides.iter_mut().zip([-1.0, 1.0]) {
-            for k in 0..=(far / STEP) as usize {
-                let s = (here + way * (cut.lift / 2.0 + k as f64 * STEP)).rem_euclid(perimeter);
-                if !tabs.iter().any(|&o| arc_between(o, s, perimeter) < cut.lift / 2.0 - 1e-6) {
-                    side.push(point_at(ring, s));
-                }
-            }
+        let far = cut.lift.min((walk.length() - (ends[1] - ends[0])) / 4.0).max(0.0);
+        for (i, way) in [-1.0, 1.0].into_iter().enumerate() {
+            let places = (0..=(far / STEP) as usize).map(|k| ends[i] + way * k as f64 * STEP);
+            sides[if turned { 1 - i } else { i }].extend(places.filter(|&s| !held(s)).map(|s| walk.at(s)));
         }
     };
-    look(ring, nearest_along(ring, own.at).0, tabs);
-    let beside = cut.down.get(own.shape).and_then(|l| l.iter().min_by(|a, b| nearest_along(a, own.at).1.total_cmp(&nearest_along(b, own.at).1)));
-    if let Some(down) = beside {
-        let held: Vec<f64> = tabs.iter().map(|&s| nearest_along(down, point_at(ring, s)).0).collect();
+    let here = nearest_along(walk.ring, own.at).0;
+    look(walk, [here - half, here + half], false, &|s| tabs.iter().any(|&o| arc_between(o, s, walk.length()) < half - 1e-6));
+    let near = |ring: &Vec<P2>| nearest_along(ring, own.at);
+    let beside = cut.down.get(own.shape).and_then(|l| l.iter().map(near).enumerate().min_by(|a, b| a.1.1.total_cmp(&b.1.1)));
+    if let Some((l, (here, _))) = beside {
+        let down = Walk::new(&cut.down[own.shape][l]);
         // The passes down may run the other way round.
-        let (here, d) = (nearest_along(down, own.at).0, own.along);
-        let t = direction(down, here);
-        if t[0] * d[0] + t[1] * d[1] < 0.0 {
-            let turned: Vec<P2> = down.iter().rev().copied().collect();
-            let held: Vec<f64> = held.iter().map(|&s| nearest_along(&turned, point_at(down, s)).0).collect();
-            look(&turned, nearest_along(&turned, own.at).0, &held);
+        let t = down.direction(here);
+        let turned = t[0] * own.along[0] + t[1] * own.along[1] < 0.0;
+        if automatic {
+            // Lifted for longer than the tab itself, as far as it takes. Where no stretch is, they
+            // do not run beside it.
+            let lifted = &cut.beside[own.shape][l];
+            let lap = |s: f64, &(a, _): &(f64, f64)| a + (s - a).rem_euclid(down.length());
+            if let Some(&(a, b)) = lifted.iter().find(|i| lap(here, i) <= i.1) {
+                look(&down, [a, b], turned, &|s| lifted.iter().any(|i| (i.0 + 1e-6..i.1 - 1e-6).contains(&lap(s, i))));
+            }
         } else {
-            look(down, here, &held);
+            let held: Vec<f64> = tabs.iter().map(|&s| nearest_along(down.ring, walk.at(s)).0).collect();
+            look(&down, [here - half, here + half], turned, &|s| held.iter().any(|&o| arc_between(o, s, down.length()) < half - 1e-6));
         }
     }
     let [before, after] = sides;
@@ -380,17 +446,33 @@ fn neck(cut: &Cut, on: &[Vec<Vec<f64>>], own: &Centre) -> f64 {
 const MOST_LOST: f64 = 0.05;
 
 /// How much of the tab at `own` (placed at `at` on the outline) its own loop cuts away where it
-/// comes back past it, as on the other side of a narrow notch: 0 for none, 1 for all. The cut
-/// running on from the tab, straight or round a corner, is [`neck`]'s to judge.
-fn lost_to_own(cut: &Cut, on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
+/// comes back past it, as on the other side of a narrow notch: 0 for none, 1 for all.
+fn lost_to_own(cut: &Cut, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
+    let rows = lost_across(cut, &walks[own.shape][own.ring], own, &coming_back(cut, walks, on, at, own));
+    rows.iter().sum::<f64>() / rows.len() as f64
+}
+
+/// How wide a strip of the tab at `own` still goes all the way across the cut, by what its own loop
+/// and others cut away where they run past it. A cut along the tab's far side leaves none, however
+/// little of the tab it takes: what the tab would hold on to is gone. One across its end leaves
+/// the rest.
+fn left_across(cut: &Cut, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>], boxes: &[Vec<[f64; 4]>], region: &Region, own: &Centre) -> f64 {
+    let Some((at, _)) = nearest_outline(std::slice::from_ref(region), own.at) else { return f64::MAX };
+    let mut past = coming_back(cut, walks, on, at, own);
+    past.extend(others_through(cut, on, boxes, own));
+    let most = lost_across(cut, &walks[own.shape][own.ring], own, &past).into_iter().fold(0.0, f64::max);
+    (cut.lift - cut.tool_diameter) * (1.0 - most)
+}
+
+/// Where the loop of the tab at `own` (beside `at` on the outline) comes back past it at full depth.
+/// The cut running on from the tab, straight or round a corner, is [`neck`]'s to judge.
+fn coming_back(cut: &Cut, walks: &[Vec<Walk>], on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> Vec<P2> {
     const STEP: f64 = 0.25;
-    const SLACK: f64 = 0.05;
-    let ring = &cut.loops[own.shape][own.ring];
+    let walk = &walks[own.shape][own.ring];
     let tabs = &on[own.shape][own.ring];
-    let perimeter = ring_length(ring);
-    let here = nearest_along(ring, own.at).0;
+    let perimeter = walk.length();
+    let here = nearest_along(walk.ring, own.at).0;
     let (c, t) = (own.at, own.along);
-    let radius = cut.tool_diameter / 2.0;
     let length = cut.lift - cut.tool_diameter;
     let reach = length / 2.0 + 2.0 * cut.tool_diameter + cut.last;
     // The passes before the final one run further from the outline, on this side of the loop.
@@ -402,11 +484,14 @@ fn lost_to_own(cut: &Cut, on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
         let mut running_on = true;
         for k in 0..=half {
             let s = (here + way * k as f64 * STEP).rem_euclid(perimeter);
-            let q = point_at(ring, s);
-            let d = direction(ring, s);
-            let near = dist(q, c) <= reach;
-            running_on &= near && d[0] * t[0] + d[1] * t[1] > -0.2;
-            if running_on || !near || tabs.iter().any(|&o| arc_between(o, s, perimeter) <= cut.lift / 2.0 + 1e-6) {
+            let q = walk.at(s);
+            if dist(q, c) > reach {
+                running_on = false;
+                continue;
+            }
+            let d = walk.direction(s);
+            running_on &= d[0] * t[0] + d[1] * t[1] > -0.2;
+            if running_on || tabs.iter().any(|&o| arc_between(o, s, perimeter) <= cut.lift / 2.0 + 1e-6) {
                 continue;
             }
             back.push(q);
@@ -415,23 +500,34 @@ fn lost_to_own(cut: &Cut, on: &[Vec<Vec<f64>>], at: P2, own: &Centre) -> f64 {
             }
         }
     }
-    if back.is_empty() {
-        return 0.0;
-    }
-    // The tab: its length along the loop, the cutter's width across it.
+    back
+}
+
+/// How much of the tab at `own` a cutter at `past` takes, in strips along it from one side of the
+/// cut to the other: 0 for none of a strip, 1 for all.
+fn lost_across(cut: &Cut, walk: &Walk, own: &Centre, past: &[P2]) -> [f64; 12] {
+    const SLACK: f64 = 0.05;
     const ALONG: usize = 24;
-    const ACROSS: usize = 12;
-    let mut lost = 0;
+    let mut lost = [0.0; 12];
+    if past.is_empty() {
+        return lost;
+    }
+    let here = nearest_along(walk.ring, own.at).0;
+    let length = cut.lift - cut.tool_diameter;
+    // The tab: its length along the loop, the cutter's width across it.
+    let across = lost.len() as f64;
     for i in 0..ALONG {
-        let s = (here + length * ((i as f64 + 0.5) / ALONG as f64 - 0.5)).rem_euclid(perimeter);
-        let (q, d) = (point_at(ring, s), direction(ring, s));
-        for j in 0..ACROSS {
-            let w = cut.tool_diameter * ((j as f64 + 0.5) / ACROSS as f64 - 0.5);
+        let s = here + length * ((i as f64 + 0.5) / ALONG as f64 - 0.5);
+        let (q, d) = (walk.at(s), walk.direction(s));
+        for (j, lost) in lost.iter_mut().enumerate() {
+            let w = cut.tool_diameter * ((j as f64 + 0.5) / across - 0.5);
             let q = [q[0] - d[1] * w, q[1] + d[0] * w];
-            lost += usize::from(back.iter().any(|&b| dist(b, q) < radius - SLACK));
+            if past.iter().any(|&b| dist(b, q) < cut.tool_diameter / 2.0 - SLACK) {
+                *lost += 1.0 / ALONG as f64;
+            }
         }
     }
-    lost as f64 / (ALONG * ACROSS) as f64
+    lost
 }
 
 /// What to say of the placed tabs that can't be cut as asked, counted from 1 as the Profile Tabs
@@ -470,6 +566,30 @@ pub fn warnings(spots: &[Spot]) -> Vec<String> {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// What to say of the automatic tabs that hold by too little; `avoiding` when they are already kept
+/// off corners. No brackets, as [`warnings`].
+pub(crate) fn weak_warnings(weak: Weak, avoiding: bool) -> Vec<String> {
+    let instead = "place tabs yourself with Profile Tabs";
+    let narrow = (weak.narrow > 0).then(|| {
+        let what = if weak.narrow == 1 {
+            "1 automatic tab holds by less than half its length".into()
+        } else {
+            format!("{} automatic tabs hold by less than half their length", weak.narrow)
+        };
+        let first = if avoiding { "try fewer or longer tabs, or" } else { "turn on Keep tabs off corners and curves, make the tabs longer or" };
+        format!("{what} where the cut turns: {first} {instead}")
+    });
+    let cut_away = (weak.cut_away > 0).then(|| {
+        let what = if weak.cut_away == 1 {
+            "1 automatic tab is cut into where the cut runs past it".into()
+        } else {
+            format!("{} automatic tabs are cut into where the cut runs past them", weak.cut_away)
+        };
+        format!("{what} again: {instead}")
+    });
+    narrow.into_iter().chain(cut_away).collect()
 }
 
 /// "placed tab 2", "placed tabs 1, 2 and 5".
