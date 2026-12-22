@@ -248,6 +248,22 @@ with tempfile.TemporaryDirectory() as folder:
         assert ("cut into where the cut runs past it again" in new.program("notch")) == any(bad)
     print("a tab the other side of a notch cuts through is crossed out and warned of; level ones hold")
 
+    # ---- A tab over the point where the cut starts and ends is held up on both sides of it, on the
+    # way down and in the final pass.
+    for (way, y, up), final, shape in itertools.product((("climb", 23.5, 1), ("conventional", 56.5, -1)), (0, 0.5), ("flat", "ramped")):
+        out = new.run(setup(new) + sketch(new, "Parts", rect(new, [20, 20], [80, 60]))
+                      + [profile(new, count=1, side="inside", final_pass=final, tab_shape=shape, direction=way)] + line(new, [10, y], [30, y])
+                      + [tabs(new, line=picks()), new.step("sketch.inspect", sketch="Cut toolpath"), new.export("start")])
+        assert [t["at"] for t in out[-3]["tabs"]] == [[20, y]] and not out[-3]["tabs"][0]["warning"], out[-3]
+        for cut in (cut_by(new.program("start")), drawn(out[-2])):
+            for off in {0, final}:
+                x0 = 20 + TOOL / 2 + off
+                y0 = x0 if up > 0 else 80 - x0
+                low = min(floor(cut, q) for i in range(56) for q in ((x0, y0 + up * i / 10), (x0 + i / 10, y0)))
+                assert low > -DEPTH + THICK - 1e-3, f"{way} {final} {shape}: cut to {low} in the tab, {off} mm off the last loop"
+            assert floor(cut, (50, 20 + TOOL / 2)) == floor(cut, (50, 60 - TOOL / 2)) == -DEPTH
+    print("a tab where the cut starts is whole, with and without a final pass")
+
     # ---- The preview marks the tabs, and says nothing is wrong before a line is picked.
     design = folder / "two.sc"
     new.run(setup(new) + two(new) + [profile(new)] + across(new), save=design)

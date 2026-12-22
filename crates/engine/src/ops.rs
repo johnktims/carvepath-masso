@@ -1045,11 +1045,14 @@ pub(crate) fn tab_intervals(ring: &[P2], centres: &[P2], within: f64, lift: f64)
 }
 
 /// [`tab_intervals`] for placed tabs, whose centres are on `ring`. One can lie over the ring's
-/// first point: the part of it before that point is given at the ring's end too.
+/// first point, either way: it is given at both ends of the ring, so that a pass once round lifts
+/// for the part of it at each.
 fn placed_intervals(ring: &[P2], centres: &[P2], lift: f64) -> Vec<(f64, f64)> {
     let perimeter = ring_length(ring);
     let mut v = tab_intervals(ring, centres, 1e-6, lift);
-    let over: Vec<(f64, f64)> = v.iter().filter(|i| i.0 < 0.0).map(|i| (i.0 + perimeter, i.1 + perimeter)).collect();
+    let before = v.iter().filter(|i| i.0 < 0.0).map(|i| (i.0 + perimeter, i.1 + perimeter));
+    let after = v.iter().filter(|i| i.1 > perimeter).map(|i| (i.0 - perimeter, i.1 - perimeter));
+    let over: Vec<(f64, f64)> = before.chain(after).collect();
     v.extend(over);
     v
 }

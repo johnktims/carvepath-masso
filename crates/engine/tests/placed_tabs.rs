@@ -171,6 +171,58 @@ fn placed_tabs_hold_full_thickness_where_the_line_crossed_and_nowhere_else() {
     }
 }
 
+/// How far a pass runs level at `top`, but for what thinning its points takes off a ramp's end.
+fn length_at(p: &Pass, top: f64) -> f64 {
+    let level = |z: f64| (z - top).abs() < 0.005;
+    p.moves.windows(2).filter(|w| level(w[0].to[2]) && level(w[1].to[2])).map(|w| (w[0].to[0] - w[1].to[0]).hypot(w[0].to[1] - w[1].to[1])).sum()
+}
+
+#[test]
+fn a_tab_is_whole_wherever_the_cut_starts() {
+    let hexagon = (0..6).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_3).map(|t| [50.0 + 40.0 * t.cos(), 50.0 + 40.0 * t.sin()]).collect();
+    let mut short = Vec::new();
+    let mut tried = 0;
+    for (name, outline) in [("rectangle", rect(20.0, 20.0, 80.0, 60.0)), ("hexagon", hexagon)] {
+        // Right round the outline, past the first point of every loop cut along it.
+        let round: Vec<P2> = (0..outline.len())
+            .flat_map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                let n = (a[0] - b[0]).hypot(a[1] - b[1]).round() as usize;
+                (0..n).map(move |k| k as f64 / n as f64).map(move |t| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+            })
+            .collect();
+        let r = [part(outline)];
+        for side in [Side::Inside, Side::Outside] {
+            for direction in [Direction::Climb, Direction::Conventional] {
+                for tab_shape in [TabShape::Flat, TabShape::Ramped] {
+                    for (final_pass, ramp_angle_deg) in [(0.0, 0.0), (0.5, 0.0), (0.5, 3.0)] {
+                        for &at in &round {
+                            let p = ProfileParams { side, direction, tab_shape, final_pass, ramp_angle_deg, placed_tabs: vec![at], ..quarter_inch() };
+                            let op = profile(&r, &p).unwrap();
+                            // With a ramp down, only the final pass goes round just once.
+                            let once = if ramp_angle_deg > 0.0 { op.passes.len() - 1 } else { 0 };
+                            for (i, pass) in op.passes.iter().enumerate().skip(once) {
+                                if pass.moves.iter().all(|m| m.to[2] > -7.0 - 1e-6) {
+                                    continue;
+                                }
+                                tried += 1;
+                                let l = length_at(pass, -7.0);
+                                // The tab and the cutter; up to one short move more where a ramp ends on a curve.
+                                if !(12.34..12.55).contains(&l) {
+                                    short.push(format!(
+                                        "{name} {side:?} {direction:?} {tab_shape:?} {final_pass} {ramp_angle_deg} {at:?} pass {i}: {l:.2}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(short.is_empty(), "{} of {tried} passes don't lift for the whole tab: {:#?}", short.len(), &short[..short.len().min(40)]);
+}
+
 /// How many separate stretches of a pass run level at `top`.
 fn held(p: &Pass, top: f64) -> usize {
     let on: Vec<bool> = p.moves.windows(2).filter(|w| w[0].to[..2] != w[1].to[..2]).map(|w| w.iter().all(|m| (m.to[2] - top).abs() < 1e-9)).collect();
