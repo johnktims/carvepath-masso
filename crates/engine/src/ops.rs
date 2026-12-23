@@ -7,8 +7,10 @@
 //! into negative Z.
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 use crate::clearing::{inset, pocket as concentric_loops};
+use crate::track::Track;
 use crate::{Error, P2, Region, err, point_in_loop, seg_dist, signed_area, simplify};
 
 // ------------------------------------------------------------------ tools ----
@@ -661,15 +663,20 @@ impl Default for ProfileParams {
 /// whether the material is inside this loop (to its left when the loop runs
 /// counter-clockwise).
 pub(crate) fn orient(mut ring: Vec<P2>, material_inside: bool, dir: Direction) -> Vec<P2> {
-    let ccw = signed_area(&ring) > 0.0;
+    if runs_other_way(&ring, material_inside, dir) {
+        ring.reverse();
+    }
+    ring
+}
+
+/// Whether a loop runs against the direction it is to be cut in.
+fn runs_other_way(ring: &[P2], material_inside: bool, dir: Direction) -> bool {
+    let ccw = signed_area(ring) > 0.0;
     // Material on the right when the material is inside a clockwise loop, or
     // outside a counter-clockwise one.
     let material_right = material_inside != ccw;
     let want_right = dir == Direction::Climb;
-    if material_right != want_right {
-        ring.reverse();
-    }
-    ring
+    material_right != want_right
 }
 
 /// Offset loops for a cut on `side` of the region at tool-centre distance d,
@@ -754,10 +761,11 @@ struct ShapeCut {
     finals: Vec<(Vec<P2>, bool)>,
     /// The automatic tabs on each loop of it.
     tabs: Vec<Vec<P2>>,
-    /// The outline the passes down follow: `final_pass` further out, or the same.
-    rough: Vec<(Vec<P2>, bool)>,
-    /// The loops of `rough` in the direction they are cut.
+    /// The outline the passes down follow, `final_pass` further out or the same, its loops in the
+    /// direction they are cut.
     down: Vec<Vec<P2>>,
+    /// Which of those loops that turned round.
+    turned: Vec<bool>,
     /// With a final pass, the stretches of `down` lifted beside the automatic tabs.
     beside: Vec<Vec<(f64, f64)>>,
 }
@@ -768,7 +776,8 @@ impl ShapeCut {
         let (d, last) = (side_offset(p), if p.side == Side::On { 0.0 } else { p.final_pass });
         let finals = side_loops(region, p.side, d, p.step);
         let rough = if last > 0.0 { side_loops(region, p.side, d + last, p.step) } else { finals.clone() };
-        let down: Vec<Vec<P2>> = rough.iter().map(|(ring, inside)| orient(ring.clone(), *inside, p.direction)).collect();
+        let turned: Vec<bool> = rough.iter().map(|(ring, inside)| runs_other_way(ring, *inside, p.direction)).collect();
+        let down: Vec<Vec<P2>> = rough.into_iter().map(|(ring, inside)| orient(ring, inside, p.direction)).collect();
         // Spaced from a loop's first point, which turning it round changes: without a final pass
         // they are spaced along the loop as it is cut.
         let tabs: Vec<Vec<P2>> = if last > 0.0 {
@@ -781,7 +790,78 @@ impl ShapeCut {
         } else {
             vec![Vec::new(); down.len()]
         };
-        ShapeCut { finals, tabs, rough, down, beside }
+        ShapeCut { finals, tabs, down, turned, beside }
+    }
+}
+
+/// What a Profile with tabs takes to calculate, to refuse one that is too large with what to do
+/// about it: SolidCraft stops a plugin that goes over its fuel (computation) or memory without
+/// letting it say anything.
+///
+/// The rates were measured on the plugin's build, on circles, wavy shapes and squares of several
+/// sizes, numbers of tabs and passes. For fuel they are out by up to a quarter either way, so a job
+/// is refused well before the limit; for memory they are much nearer.
+struct Work {
+    shapes: usize,
+    /// Of the loops followed, on the final pass and the passes down.
+    points: f64,
+    /// Those points again for each time they are cut.
+    cut: f64,
+    tabs: f64,
+    /// Each tab's loop's points, all together.
+    looked_at: f64,
+    final_pass: bool,
+}
+
+/// The most of the plugin's 100,000,000,000 fuel and 128 MiB a Profile with tabs may be expected to
+/// take. The rest is for its drawing and for being out.
+const MOST_FUEL: f64 = 78e9;
+const MOST_MEMORY: f64 = 116.0 * 1024.0 * 1024.0;
+
+impl Work {
+    fn of(cuts: &[ShapeCut], p: &ProfileParams) -> Work {
+        let finals = cuts.iter().flat_map(|c| &c.finals).map(|f| f.0.len()).sum::<usize>() as f64;
+        let down = cuts.iter().flat_map(|c| &c.down).map(Vec::len).sum::<usize>() as f64;
+        let final_pass = p.side != Side::On && p.final_pass > 0.0;
+        let loops = cuts.iter().map(|c| c.finals.len()).sum::<usize>().max(1) as f64;
+        let on_loops = cuts.iter().flat_map(|c| c.finals.iter().zip(&c.tabs)).map(|(f, tabs)| f.0.len() * tabs.len()).sum::<usize>() as f64;
+        let placed = p.placed_tabs.len() as f64;
+        Work {
+            shapes: cuts.len(),
+            points: finals + down,
+            cut: down * pass_depths(p.depth, p.tool.pass_depth).len() as f64 + if final_pass { finals } else { 0.0 },
+            tabs: placed + cuts.iter().flat_map(|c| &c.tabs).map(Vec::len).sum::<usize>() as f64,
+            looked_at: on_loops + placed * finals / loops,
+            final_pass,
+        }
+    }
+
+    /// Refuses the job if it is too large, with the `moves` that `done` of its shapes take.
+    fn check(&self, moves: usize, done: usize) -> Result<(), Error> {
+        let either = |without: f64, with: f64| if self.final_pass { with } else { without };
+        let share = |moves: f64| {
+            let fuel = self.points * either(16_000.0, 27_800.0)
+                + self.cut * 1_850.0
+                + self.looked_at * either(410.0, 2_480.0)
+                + self.tabs * 3.6e6
+                + moves * 22_000.0;
+            let memory = (self.points * either(40.0, 56.0)).max(moves * 84.0);
+            (fuel / MOST_FUEL).max(memory / MOST_MEMORY)
+        };
+        if share(moves as f64) <= 1.0 {
+            return Ok(());
+        }
+        // How many would fit, with the moves the rest are likely to take.
+        let all = if done > 0 { moves as f64 * self.shapes as f64 / done as f64 } else { self.cut / 10.0 };
+        let fit = (0.9 * self.shapes as f64 / share(all).max(1.0)) as usize;
+        if fit == 0 || self.shapes == 1 {
+            return err("profile: this is too much to calculate with tabs. Use fewer tabs or a deeper pass depth, or make the shape simpler");
+        }
+        err(format!(
+            "profile: these {} shapes are too many to calculate at once with tabs. Pick about {fit} for this toolpath and cut the rest with more \
+             Profile toolpaths, then export the G-code of one toolpath at a time",
+            self.shapes
+        ))
     }
 }
 
@@ -790,9 +870,9 @@ fn check_tabs(regions: &[Region], p: &ProfileParams, cuts: &[ShapeCut]) -> (Vec<
     let plan = TabPlan::of(p);
     let d = side_offset(p);
     let last = if p.side == Side::On { 0.0 } else { p.final_pass };
-    let loops: Vec<Vec<Vec<P2>>> = cuts.iter().map(|c| c.finals.iter().map(|(ring, _)| ring.clone()).collect()).collect();
+    let loops: Vec<Vec<&[P2]>> = cuts.iter().map(|c| c.finals.iter().map(|(ring, _)| ring.as_slice()).collect()).collect();
     let automatic: Vec<Vec<Vec<P2>>> = cuts.iter().map(|c| c.tabs.clone()).collect();
-    let down: Vec<Vec<Vec<P2>>> = if last > 0.0 { cuts.iter().map(|c| c.down.clone()).collect() } else { Vec::new() };
+    let down: Vec<Vec<&[P2]>> = if last > 0.0 { cuts.iter().map(|c| c.down.iter().map(Vec::as_slice).collect()).collect() } else { Vec::new() };
     let beside: Vec<Vec<Vec<(f64, f64)>>> = cuts.iter().map(|c| c.beside.clone()).collect();
     let cut = crate::placed_tabs::Cut {
         loops: &loops,
@@ -836,11 +916,8 @@ pub fn automatic_tabs(regions: &[Region], p: &ProfileParams) -> Vec<P2> {
         .iter()
         .flat_map(|region| {
             let centres: Vec<P2> = ShapeCut::of(region, p).tabs.concat();
-            centres
-                .into_iter()
-                .filter_map(|c| crate::placed_tabs::nearest_outline(std::slice::from_ref(region), c))
-                .map(|(q, _)| q)
-                .collect::<Vec<_>>()
+            let outlines: Vec<Track> = region.loops().map(|ring| Track::new(ring)).collect();
+            centres.into_iter().filter_map(|c| crate::placed_tabs::nearest_on(&outlines, c)).map(|(q, _)| q).collect::<Vec<_>>()
         })
         .collect()
 }
@@ -877,6 +954,10 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         TabShape::Ramped => apply_ramped_tabs(&pts, perimeter, intervals, tab_top, slope),
     };
     let cuts: Vec<ShapeCut> = regions.iter().map(|r| ShapeCut::of(r, p)).collect();
+    let work = tabs_on.then(|| Work::of(&cuts, p));
+    if let Some(work) = &work {
+        work.check(0, 0)?;
+    }
     let (placed, weak) = place_tabs(regions, p, &cuts)?;
     // Loops with fewer tabs than asked (and the fewest any got), and loops with none.
     let (mut fewer, mut fewest, mut bare) = (0, usize::MAX, 0);
@@ -884,12 +965,16 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
     // With a final pass, the passes down follow an outline `last` further from the part, and the
     // final pass the outline itself, once at full depth. Tabs are placed on the final outline,
     // and the passes down lift beside them.
-    let mut passes = Vec::new();
+    let mut passes: Vec<Pass> = Vec::new();
+    let mut moves = 0;
     // Shapes the tool does not fit in (an inside cut of a hole narrower than the tool).
     let mut uncut = 0;
     for (r, (region, cut)) in regions.iter().zip(cuts).enumerate() {
         let before = passes.len();
-        let ShapeCut { finals, tabs, rough, down, beside: mut tabs_down } = cut;
+        let ShapeCut { finals, tabs, down, turned, beside: mut tabs_down } = cut;
+        // As the outline has them.
+        let rough: Vec<Vec<P2>> =
+            down.iter().zip(turned).map(|(ring, turned)| if turned { ring.iter().rev().copied().collect() } else { ring.clone() }).collect();
         for (ring, _) in &finals {
             let perimeter = ring_length(ring);
             match (wanted(perimeter), fit(perimeter)) {
@@ -902,12 +987,13 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         let placed_on =
             |l: usize| -> Vec<P2> { placed.iter().flat_map(|s| &s.centres).filter(|c| (c.shape, c.ring) == (r, l)).map(|c| c.at).collect() };
         let mut placed_down: Vec<Vec<P2>> = if last > 0.0 { vec![Vec::new(); rough.len()] } else { (0..rough.len()).map(placed_on).collect() };
-        if last > 0.0 {
+        if last > 0.0 && placed.iter().flat_map(|s| &s.centres).any(|c| c.shape == r) {
+            let tracks: Vec<Track> = rough.iter().map(|ring| Track::new(ring)).collect();
             for c in placed.iter().flat_map(|s| &s.centres).filter(|c| c.shape == r).map(|c| c.at) {
                 // Beside it, `last` further out: more in a sharp corner, where the loops meet.
-                let beside = (0..rough.len()).map(|l| (l, nearest_along(&rough[l].0, c))).min_by(|x, y| x.1.1.total_cmp(&y.1.1));
+                let beside = (0..rough.len()).map(|l| (l, tracks[l].nearest(c))).min_by(|x, y| x.1.1.total_cmp(&y.1.1));
                 if let Some((l, (s, _))) = beside.filter(|b| b.1.1 <= 6.0 * last + p.step) {
-                    placed_down[l].push(point_at(&rough[l].0, s));
+                    placed_down[l].push(tracks[l].at(s));
                 }
             }
         }
@@ -915,13 +1001,13 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         // the most deeply nested loops first, each level's passes down and then its final pass.
         // A shape without holes keeps one level, and today's order, even where the cutter bridges
         // a narrow opening and its offset has a loop inside another.
-        let nest = |l: &[(Vec<P2>, bool)]| -> Vec<usize> {
+        let nest = |rings: &[Vec<P2>]| -> Vec<usize> {
             if region.holes.is_empty() {
-                return vec![0; l.len()];
+                return vec![0; rings.len()];
             }
-            let rings: Vec<Vec<P2>> = l.iter().map(|(r, _)| r.clone()).collect();
-            rings.iter().map(|r| crate::laser::depth_of(r, &rings)).collect()
+            rings.iter().map(|r| crate::laser::depth_of(r, rings)).collect()
         };
+        let (finals, final_inside): (Vec<Vec<P2>>, Vec<bool>) = finals.into_iter().unzip();
         let (rough_nest, final_nest) = (nest(&rough), nest(&finals));
         let mut levels: Vec<usize> = rough_nest.iter().chain(&final_nest).copied().collect();
         levels.sort_unstable_by(|a, b| b.cmp(a));
@@ -940,8 +1026,8 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
                 }
             }
             if last > 0.0 {
-                for (l, ((ring, material_inside), _)) in finals.iter().zip(&final_nest).enumerate().filter(|(_, (_, n))| **n == level) {
-                    let ring = orient(ring.clone(), *material_inside, p.direction);
+                for (l, (ring, _)) in finals.iter().zip(&final_nest).enumerate().filter(|(_, (_, n))| **n == level) {
+                    let ring = orient(ring.clone(), final_inside[l], p.direction);
                     let perimeter = ring_length(&ring);
                     let mut intervals = intervals_once_round(&ring, &tabs[l], lift);
                     intervals.extend(intervals_once_round(&ring, &placed_on(l), lift));
@@ -954,6 +1040,10 @@ pub fn profile(regions: &[Region], p: &ProfileParams) -> Result<Operation, Error
         }
         if passes.len() == before {
             uncut += 1;
+        }
+        if let Some(work) = &work {
+            moves += passes[before..].iter().map(|pass| pass.moves.len()).sum::<usize>();
+            work.check(moves, r + 1)?;
         }
     }
     let mut warnings: Vec<String> = uncut_warning(uncut, regions.len(), &p.tool).into_iter().collect();
@@ -1022,13 +1112,14 @@ fn straight_stretches(ring: &[P2]) -> Vec<(f64, f64)> {
 /// the nearest straight stretch that holds its whole `span`. A tab moves at most half the room
 /// its neighbours leave it, so tabs never meet; one with no such stretch in reach stays put.
 pub(crate) fn tab_centres(ring: &[P2], n: usize, span: f64, avoid_corners: bool) -> Vec<P2> {
-    let perimeter = ring_length(ring);
+    let track = Track::new(ring);
+    let perimeter = track.length();
     if n == 0 || perimeter <= 0.0 {
         return Vec::new();
     }
     let even = (0..n).map(|k| perimeter * (k as f64 + 0.5) / n as f64);
     if !avoid_corners {
-        return even.map(|s| point_at(ring, s)).collect();
+        return even.map(|s| track.at(s)).collect();
     }
     let room: Vec<(f64, f64)> =
         straight_stretches(ring).into_iter().filter(|&(a, b)| b - a >= span).map(|(a, b)| (a + span / 2.0, b - span / 2.0)).collect();
@@ -1039,7 +1130,7 @@ pub(crate) fn tab_centres(ring: &[P2], n: usize, span: f64, avoid_corners: bool)
             .flat_map(|&(a, b)| [-perimeter, 0.0, perimeter].map(|k| s.clamp(a + k, b + k)))
             .min_by(|x, y| (x - s).abs().total_cmp(&(y - s).abs()))
             .filter(|c| (c - s).abs() <= reach + 1e-9);
-        point_at(ring, moved.unwrap_or(s).rem_euclid(perimeter))
+        track.at(moved.unwrap_or(s).rem_euclid(perimeter))
     })
     .collect()
 }
@@ -1049,44 +1140,14 @@ pub(crate) fn ring_length(ring: &[P2]) -> f64 {
     (0..n).map(|i| len2(ring[i], ring[(i + 1) % n])).sum()
 }
 
-/// The point `s` along a closed ring from its first point.
-pub(crate) fn point_at(ring: &[P2], s: f64) -> P2 {
-    let n = ring.len();
-    let mut left = s;
-    for i in 0..n {
-        let (a, b) = (ring[i], ring[(i + 1) % n]);
-        let l = len2(a, b);
-        if left <= l && l > 0.0 {
-            let t = left / l;
-            return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
-        }
-        left -= l;
-    }
-    ring.first().copied().unwrap_or([0.0, 0.0])
-}
-
-/// Where on `ring` (arc length from its first point) the point nearest `q` lies, and how far
-/// from it.
-pub(crate) fn nearest_along(ring: &[P2], q: P2) -> (f64, f64) {
-    let n = ring.len();
-    let (mut best, mut at, mut s) = (f64::MAX, 0.0, 0.0);
-    for i in 0..n {
-        let (a, b) = (ring[i], ring[(i + 1) % n]);
-        let l = len2(a, b);
-        let t = if l > 0.0 { (((q[0] - a[0]) * (b[0] - a[0]) + (q[1] - a[1]) * (b[1] - a[1])) / (l * l)).clamp(0.0, 1.0) } else { 0.0 };
-        let dist = len2(q, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-        if dist < best {
-            (best, at) = (dist, s + l * t);
-        }
-        s += l;
-    }
-    (at, best)
-}
-
 /// The stretches of `ring` (arc length) lifted for the tabs centred at `centres`, `lift` long:
 /// those of the centres within `within` of the ring.
 pub(crate) fn tab_intervals(ring: &[P2], centres: &[P2], within: f64, lift: f64) -> Vec<(f64, f64)> {
-    centres.iter().map(|&c| nearest_along(ring, c)).filter(|&(_, dist)| dist <= within).map(|(at, _)| (at - lift / 2.0, at + lift / 2.0)).collect()
+    if centres.is_empty() {
+        return Vec::new();
+    }
+    let track = Track::new(ring);
+    centres.iter().map(|&c| track.nearest(c)).filter(|&(_, dist)| dist <= within).map(|(at, _)| (at - lift / 2.0, at + lift / 2.0)).collect()
 }
 
 /// [`tab_intervals`] for tabs whose centres are on `ring` but anywhere along it.
@@ -1118,20 +1179,21 @@ fn short_way(a: f64, b: f64, perimeter: f64) -> f64 {
 /// final one does not run beside it.
 fn intervals_beside(finals: &[(Vec<P2>, bool)], centres: &[Vec<P2>], down: &[Vec<P2>], lift: f64, radius: f64, within: f64) -> Vec<Vec<(f64, f64)>> {
     const STEP: f64 = 0.25;
-    let lengths: Vec<f64> = down.iter().map(|ring| ring_length(ring)).collect();
+    let tracks: Vec<Track> = down.iter().map(|ring| Track::new(ring)).collect();
     let beside = |q: P2| {
-        let near = down.iter().map(|ring| nearest_along(ring, q)).enumerate().min_by(|x, y| x.1.1.total_cmp(&y.1.1));
+        let near = tracks.iter().map(|track| track.nearest(q)).enumerate().min_by(|x, y| x.1.1.total_cmp(&y.1.1));
         near.filter(|(_, (_, d))| *d <= within).map(|(l, (s, _))| (l, s))
     };
     let mut out = vec![Vec::new(); down.len()];
     for ((ring, _), centres) in finals.iter().zip(centres) {
-        let perimeter = ring_length(ring);
+        let track = Track::new(ring);
+        let perimeter = track.length();
         for &c in centres {
-            let middle = nearest_along(ring, c).0;
+            let middle = track.nearest(c).0;
             // Evenly along `length` of the final loop, the tab in the middle.
             let along = |length: f64| -> Vec<P2> {
                 let n = (length / STEP).ceil().max(1.0) as usize;
-                (0..=n).map(|k| point_at(ring, (middle + length * (k as f64 / n as f64 - 0.5)).rem_euclid(perimeter))).collect()
+                (0..=n).map(|k| track.at((middle + length * (k as f64 / n as f64 - 0.5)).rem_euclid(perimeter))).collect()
             };
             let (lifted, tab) = (along(lift), along(lift - 2.0 * radius));
             let clear = |q: P2| tab.iter().map(|&t| len2(t, q)).fold(f64::MAX, f64::min);
@@ -1140,19 +1202,19 @@ fn intervals_beside(finals: &[(Vec<P2>, bool)], centres: &[Vec<P2>], down: &[Vec
             let mut found: Vec<Option<(f64, f64, f64)>> = vec![None; down.len()];
             for (l, s) in lifted.iter().filter_map(|&q| beside(q)) {
                 let (a, b, before) = found[l].unwrap_or((s, s, s));
-                let s = before + short_way(before, s, lengths[l]);
+                let s = before + short_way(before, s, tracks[l].length());
                 found[l] = Some((a.min(s), b.max(s), s));
             }
             let centre = beside(c);
             for (l, f) in found.into_iter().enumerate() {
                 let Some((mut a, mut b, _)) = f else { continue };
-                let length = lengths[l];
+                let length = tracks[l].length();
                 if let Some((_, s)) = centre.filter(|c| c.0 == l) {
                     let s = (a + b) / 2.0 + short_way((a + b) / 2.0, s, length);
                     (a, b) = (a.min(s - lift / 2.0), b.max(s + lift / 2.0));
                 }
                 for (end, way) in [(&mut a, -1.0), (&mut b, 1.0)] {
-                    let at = |s: f64| point_at(&down[l], s.rem_euclid(length));
+                    let at = |s: f64| tracks[l].at(s.rem_euclid(length));
                     let start = at(*end);
                     let finals_end = if len2(start, ends[0]) < len2(start, ends[1]) { ends[0] } else { ends[1] };
                     let wanted = clear(finals_end).min(radius) - 0.01;
@@ -2247,6 +2309,9 @@ pub fn job_gcode_notes(ops: &[Operation], title: &str, post: &crate::setup::Post
             out.line(&format!("G0 X{:.4} Y{:.4}", u(first[0]), u(first[1])));
             let mut at = [first[0], first[1], post.safe_z];
             out.comment(&format!("pass {}", i + 1));
+            let points: Vec<[f64; 3]> = pass.moves.iter().map(|m| m.to).collect();
+            // The end of the run of cutting moves being written.
+            let mut run_end = 0;
             let mut k = 0;
             while k < pass.moves.len() {
                 let m = &pass.moves[k];
@@ -2268,9 +2333,12 @@ pub fn job_gcode_notes(ops: &[Operation], title: &str, post: &crate::setup::Post
                 let vertical_down = (q[0] - at[0]).abs() < 1e-9 && (q[1] - at[1]).abs() < 1e-9 && q[2] < at[2];
                 // A run of cutting moves on one circle at one depth is one arc (G2/G3).
                 if !m.rapid && post.arcs {
-                    let run: Vec<[f64; 3]> =
-                        std::iter::once(at).chain(pass.moves[k - 1..].iter().take_while(|m| !m.rapid).take(ARC_MAX_POINTS).map(|m| m.to)).collect();
-                    if let Some((e, c, ccw)) = fit_arc(&run, ARC_TOLERANCE_MM, ARC_MIN_STEPS, ARC_MAX_RADIUS_MM) {
+                    if run_end < k {
+                        run_end = k + pass.moves[k..].iter().take_while(|m| !m.rapid).count();
+                    }
+                    // From where the last move ended.
+                    let run = &points[k - 2..run_end.min(k - 1 + ARC_MAX_POINTS)];
+                    if let Some((e, c, ccw)) = fit_arc(run, ARC_TOLERANCE_MM, ARC_MIN_STEPS, ARC_MAX_RADIUS_MM) {
                         let end = run[e];
                         out.line(&format!(
                             "{} X{:.4} Y{:.4} Z{:.4} I{:.4} J{:.4} F{}",
@@ -2804,38 +2872,41 @@ pub fn drawing(ops: &[Operation], safe_z: f64, max_points: usize) -> Drawing {
     for ticks in [true, false] {
         let mut tol = 0.0;
         while tol <= DRAWING_MAX_TOLERANCE {
-            let points = drawing_points(ops, safe_z, tol, ticks);
+            let points = drawing_points(ops, safe_z, tol, ticks, max_points);
             if points.len() <= max_points {
                 return Drawing { points, tolerance: tol, ticks, complete: true };
             }
             tol = if tol == 0.0 { 0.005 } else { tol * 2.0 };
         }
     }
-    let mut points = drawing_points(ops, safe_z, DRAWING_MAX_TOLERANCE, false);
+    let mut points = drawing_points(ops, safe_z, DRAWING_MAX_TOLERANCE, false, max_points);
     points.truncate(max_points);
     Drawing { points, tolerance: DRAWING_MAX_TOLERANCE, ticks: false, complete: false }
 }
 
-/// The drawing's points with each pass simplified to `tol` (0: as it is), with or without ticks.
-fn drawing_points(ops: &[Operation], safe_z: f64, tol: f64, ticks: bool) -> Vec<[f64; 3]> {
-    let total: f64 = ops.iter().map(|o| o.cut_length()).sum();
-    let spacing = (total / 600.0).max(20.0);
+/// The drawing's points with each pass simplified to `tol` (0: as it is), with or without ticks: no
+/// more passes of it than it takes to have over `max_points`, as a large job's whole path takes
+/// much of the plugin's memory.
+fn drawing_points(ops: &[Operation], safe_z: f64, tol: f64, ticks: bool, max_points: usize) -> Vec<[f64; 3]> {
     let mut budget = if ticks { 600usize } else { 0 };
-    let passes: Vec<Vec<[f64; 3]>> = ops
-        .iter()
-        .flat_map(|op| {
-            let size = (op.tool.diameter * 0.5).clamp(1.5, 5.0);
-            op.passes.iter().map(move |pass| (pass, size))
-        })
-        .map(|(pass, size)| {
-            let pass = if tol > 0.0 { simplified(pass, tol) } else { pass.clone() };
-            with_direction_ticks(&pass, spacing, size, &mut budget)
-        })
-        .collect();
+    let total: f64 = if ticks { ops.iter().map(|o| o.cut_length()).sum() } else { 0.0 };
+    let spacing = (total / 600.0).max(20.0);
     let mut pts: Vec<[f64; 3]> = Vec::new();
-    for q in joined_by_travel(&passes, safe_z) {
-        if pts.last().is_none_or(|l| (0..3).any(|i| (l[i] - q[i]).abs() > 1e-6)) {
-            pts.push(q);
+    // Where the last pass ended.
+    let mut at: Option<[f64; 3]> = None;
+    for (op, pass) in ops.iter().flat_map(|op| op.passes.iter().map(move |pass| (op, pass))) {
+        let size = (op.tool.diameter * 0.5).clamp(1.5, 5.0);
+        let pass = if tol > 0.0 { Cow::Owned(simplified(pass, tol)) } else { Cow::Borrowed(pass) };
+        let line = with_direction_ticks(&pass, spacing, size, &mut budget);
+        let from = at.map(|q| vec![q]).unwrap_or_default();
+        for q in joined_by_travel(&[from, line], safe_z) {
+            if pts.last().is_none_or(|l| (0..3).any(|i| (l[i] - q[i]).abs() > 1e-6)) {
+                pts.push(q);
+            }
+            at = Some(q);
+        }
+        if pts.len() > max_points {
+            break;
         }
     }
     pts
@@ -2918,12 +2989,34 @@ pub fn fit_arc(pts: &[[f64; 3]], tol: f64, min_steps: usize, max_r: f64) -> Opti
     let p0 = *pts.first()?;
     let mut best = None;
     let mut e = min_steps;
+    // Each circle tried is hardly another than the last, so what is known of the run about one of
+    // them mostly settles it without going through all of it again.
+    let mut known: Option<Turning> = None;
+    let mut again = 0;
     while e < pts.len() {
         let Some((c, r)) = circle_through(p0, pts[e / 2], pts[e]) else { break };
         // The way the run goes round the centre, not the bend of its first three points: on a
         // gentle arc those can bend the other way within the tolerance, and the wrong G2/G3 makes
         // the controller go the long way round the circle.
-        let Some(ccw) = (r <= max_r).then(|| run_turn(&pts[..=e], c, r, tol)).flatten() else { break };
+        if !(r <= max_r) {
+            break;
+        }
+        let sure = known.as_mut().and_then(|k| {
+            k.go_on(&pts[..=e]);
+            k.turn(c, r, tol)
+        });
+        let ccw = match sure {
+            Some(ccw) => ccw,
+            None => {
+                let Some(ccw) = run_turn(&pts[..=e], c, r, tol) else { break };
+                // Again about this circle, but not at every point where that settles nothing.
+                if e >= again {
+                    known = Some(Turning::about(c, &pts[..=e]));
+                    again = e + e / 8 + 1;
+                }
+                ccw
+            }
+        };
         best = Some((e, c, ccw));
         e += 1;
     }
@@ -2942,6 +3035,103 @@ fn circle_through(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> Option<([f64; 2], f6
     let uy = (bx * c2 - cx * b2) / d;
     let r = (ux * ux + uy * uy).sqrt();
     r.is_finite().then_some(([a[0] + ux, a[1] + uy], r))
+}
+
+/// What is known of a run of points about one centre, to tell without looking at them again that
+/// they turn about another near it as an arc does.
+struct Turning {
+    c: P2,
+    /// How many of the points it has been told of, and the last.
+    n: usize,
+    last: [f64; 3],
+    /// The least and most of: the points' distances from `c`, and the cross products of each two
+    /// neighbours seen from it.
+    far: [f64; 2],
+    cross: [f64; 2],
+    /// The longest step, and the angle turned.
+    step: f64,
+    swept: f64,
+    /// The depth of the first point, how fast it is taken to change with the angle turned, and the
+    /// most any point is off that.
+    from: f64,
+    rate: f64,
+    off: f64,
+}
+
+/// How deep a helix's points may be off it, mm.
+const HELIX_TOLERANCE_MM: f64 = 1e-4;
+
+impl Turning {
+    fn about(c: P2, run: &[[f64; 3]]) -> Turning {
+        let first = run[0];
+        let d = len2(c, [first[0], first[1]]);
+        let mut t =
+            Turning { c, n: 1, last: first, far: [d; 2], cross: [f64::MAX, f64::MIN], step: 0.0, swept: 0.0, from: first[2], rate: 0.0, off: 0.0 };
+        let turned: Vec<f64> = (2..=run.len())
+            .map(|n| {
+                t.go_on(&run[..n]);
+                t.swept
+            })
+            .collect();
+        if t.swept > 0.0 {
+            t.rate = (t.last[2] - t.from) / t.swept;
+            t.off = run[1..].iter().zip(&turned).map(|(q, turned)| (q[2] - (t.from + t.rate * turned)).abs()).fold(0.0, f64::max);
+        }
+        t
+    }
+
+    /// Told of the rest of `run`, which starts with the points it knows.
+    fn go_on(&mut self, run: &[[f64; 3]]) {
+        let widen = |r: &mut [f64; 2], v: f64| *r = [r[0].min(v), r[1].max(v)];
+        for &q in &run[self.n..] {
+            let (u, v) = ([self.last[0] - self.c[0], self.last[1] - self.c[1]], [q[0] - self.c[0], q[1] - self.c[1]]);
+            let cross = u[0] * v[1] - u[1] * v[0];
+            widen(&mut self.cross, cross);
+            widen(&mut self.far, (v[0] * v[0] + v[1] * v[1]).sqrt());
+            self.step = self.step.max(((q[0] - self.last[0]).powi(2) + (q[1] - self.last[1]).powi(2)).sqrt());
+            self.swept += cross.atan2(u[0] * v[0] + u[1] * v[1]).abs();
+            self.off = self.off.max((q[2] - (self.from + self.rate * self.swept)).abs());
+            self.last = q;
+        }
+        self.n = run.len();
+    }
+
+    /// What [`run_turn`] says of the points, where that is certain: when each of its tests is
+    /// passed with room to spare, by the most that moving the centre can change it. None when it
+    /// has to be asked.
+    fn turn(&self, c: P2, r: f64, tol: f64) -> Option<bool> {
+        const ROOM: f64 = 1e-7;
+        let moved = len2(self.c, c);
+        let (inner, outer) = (r - tol, r + tol);
+        let on_circle = self.far[0] - moved >= inner + ROOM && self.far[1] + moved <= outer - ROOM;
+        // Steps shorter than the radius turn less than a sixth of the way round, and the centre
+        // moves across none of them.
+        if !on_circle || !(self.step < inner && moved + self.step < self.far[0]) {
+            return None;
+        }
+        // Each two neighbours' cross product, seen from `c`, is out by no more than this.
+        let out = moved * self.step;
+        let ccw = self.cross[0] > 0.0;
+        let (least, most) = if ccw { (self.cross[0], self.cross[1]) } else { (-self.cross[1], -self.cross[0]) };
+        // All turn one way by a visible amount (an angle is more than its sine).
+        if !(least - out > 1e-8 * outer * outer) {
+            return None;
+        }
+        // The most any turns: up to a half, an angle is less than its sine times this.
+        let sine = (most + out) / (inner * inner);
+        let angle = sine * (1.0 + 0.2 * sine * sine);
+        let bow = r * angle * angle / 8.0;
+        // Only the ends' directions change the angle turned, to any of the points.
+        let aside = 4.0 * moved / self.far[0];
+        // A depth is off by what it is off the rate assumed, what the rate now found makes of the
+        // whole angle, and what the angles being out makes of both the rate and the point.
+        let drop = self.last[2] - self.from;
+        let steady = drop == 0.0 && self.rate == 0.0 && self.off == 0.0
+            || aside < 0.5 * self.swept
+                && self.off + (drop - self.rate * self.swept).abs() + 2.0 * drop.abs() * aside / (self.swept - aside) <= HELIX_TOLERANCE_MM - 1e-8;
+        let part_way = self.swept + aside < std::f64::consts::TAU - 1e-3 - 1e-6;
+        (sine <= 0.5 && bow <= tol - ROOM && moved <= 0.5 * self.far[0] && part_way && steady).then_some(ccw)
+    }
 }
 
 /// Whether `run` traces an arc of the circle `c`, `r` (see [`fit_arc`]): `Some(true)` when it
@@ -2981,6 +3171,63 @@ fn run_turn(run: &[[f64; 3]], c: [f64; 2], r: f64, tol: f64) -> Option<bool> {
     }
     // Depth: level, or changing in step with the angle (a helix); anything else stays lines.
     let (z0, z1) = (run[0][2], run[run.len() - 1][2]);
-    let helical = run.iter().zip(&turned).all(|(p, t)| (p[2] - (z0 + (z1 - z0) * t / swept)).abs() <= 1e-4);
+    let helical = run.iter().zip(&turned).all(|(p, t)| (p[2] - (z0 + (z1 - z0) * t / swept)).abs() <= HELIX_TOLERANCE_MM);
     helical.then_some(sign > 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`fit_arc`] going through the whole run for every circle.
+    fn plainly(pts: &[[f64; 3]], tol: f64) -> Option<(usize, [f64; 2], bool)> {
+        let mut best = None;
+        for e in ARC_MIN_STEPS..pts.len() {
+            let Some((c, r)) = circle_through(pts[0], pts[e / 2], pts[e]) else { break };
+            let Some(ccw) = (r <= ARC_MAX_RADIUS_MM).then(|| run_turn(&pts[..=e], c, r, tol)).flatten() else { break };
+            best = Some((e, c, ccw));
+        }
+        best
+    }
+
+    /// Arcs, helices and what is nearly one, by up to a few times each tolerance, are fitted as by
+    /// going through every point for every circle.
+    #[test]
+    fn an_arc_is_fitted_as_by_looking_at_every_point() {
+        let mut seed = 11u64;
+        let mut random = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as f64 / (1u64 << 31) as f64
+        };
+        let mut fitted = 0;
+        for case in 0..3000 {
+            let r = 10f64.powf(3.3 * random());
+            let (x, y) = (1000.0 * random(), 1000.0 * random());
+            let bow = 0.007 * random();
+            let turn = 2.0 * (1.0 - bow / r).max(-1.0).acos() * if random() < 0.5 { 1.0 } else { -1.0 };
+            let n = ((std::f64::consts::TAU * 1.1 / turn.abs()) as usize).min(5 + (random() * 300.0) as usize);
+            let (off, wave) = ([0.0, 0.0, 0.002, 0.008][case % 4] * random(), random());
+            let (drop, off_drop) = ([0.0, 0.0, 0.01, 2e-4 * random()][case / 4 % 4], [0.0, 3e-4][case / 16 % 2] * random());
+            let uneven = if case % 5 == 0 { 0.6 } else { 0.0 };
+            let (mut t, mut z) = (random() * 6.0, -random());
+            let mut pts: Vec<[f64; 3]> = (0..n)
+                .map(|i| {
+                    let step = turn * (1.0 - uneven * random());
+                    t += step;
+                    z -= drop * (step / turn);
+                    let r = r + off * if case % 3 == 0 { (i as f64 * wave).sin() } else { random() - 0.5 };
+                    [x + r * t.cos(), y + r * t.sin(), z + off_drop * (random() - 0.5)]
+                })
+                .collect();
+            // Straight on, or back, or the same point again.
+            if case % 7 == 0 && n > 8 {
+                let k = 6 + (random() * (n - 7) as f64) as usize;
+                pts[k] = [pts[k - 1], [x, y, z], pts[k - 2]][case / 7 % 3];
+            }
+            let (new, old) = (fit_arc(&pts, ARC_TOLERANCE_MM, ARC_MIN_STEPS, ARC_MAX_RADIUS_MM), plainly(&pts, ARC_TOLERANCE_MM));
+            assert_eq!(new, old, "case {case}");
+            fitted += old.is_some() as usize;
+        }
+        assert!((1000..2990).contains(&fitted), "{fitted} fitted");
+    }
 }

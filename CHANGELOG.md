@@ -6,6 +6,11 @@ from this repository and released together.
 
 ## Unreleased
 
+- Fixed: a Profile with tabs on many parts failed with "This plugin used all 100,000,000,000 fuel
+  allowed". On 80 mm circles with 4 tabs each it gave out at 21 circles with a 0.5 mm final pass and
+  at 72 without; about 150 and 230 now calculate. A job that is still too large is refused with
+  about how many of its shapes to pick, to cut the rest with more toolpaths. No move, tab or
+  warning changes.
 - Added: a Profile warns when a tab, placed or automatic, joins material thinner than half the tab's
   length. In a slot or an arm little wider than two cutters the cuts down both sides leave only a
   sliver for it to hold on to (a 14 mm slot, 6.35 mm cutter: 1.3 mm, or 0.3 mm with a 0.5 mm final

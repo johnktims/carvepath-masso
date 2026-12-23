@@ -475,6 +475,28 @@ with tempfile.TemporaryDirectory() as folder:
             assert moves(old) == moves(new), what
     print("automatic tabs in an inside corner are warned of; ones clear of it hold and are not")
 
+    # ---- Tabs on many circles: SolidCraft's fuel limit stopped 35 with a final pass and 80 without.
+    # More than can be calculated at once are refused with what to do, not stopped by SolidCraft.
+    def many(host, n, final):
+        across = math.ceil(math.sqrt(n))
+        centres = [[50 + 94 * (i % across), 50 + 94 * (i // across)] for i in range(n)]
+        parts = sketch(host, "Parts", *(host.step("sketch.circle.center", center=c, radius=40) for c in centres))
+        return setup(host) + parts + [profile(host, n, tabs=4, final_pass=final), host.export("many")]
+
+    for n, final in ((35, 0.5), (120, 0.5), (80, 0), (200, 0)):
+        new.run(many(new, n, final))
+        code = new.program("many")
+        passes = [p for p in code.split("( pass ")[1:]]
+        assert len(passes) % n == 0 and "hold" not in code, (n, final, len(passes))
+        print(f"  {n} circles with 4 tabs each, final pass {final}: {len(code) // 1000} kB of G-code")
+    for n, final in ((10, 0.5), (20, 0)) if old else ():
+        for host in (old, new):
+            host.run(many(host, n, final))
+        assert new.program("many") == old.program("many"), (n, final)
+    for final in (0.5, 0):
+        new.run(many(new, 420, final)[:-1], fails="these 420 shapes are too many .* Pick about [0-9]+ for this toolpath")
+    print("many circles with tabs calculate and export; too many are refused with what to do")
+
     if old:
         for shape, how in itertools.product(("flat", "ramped"), (
                 dict(tabs=3), dict(tab_placement="spacing", tab_spacing=40), dict(tabs=0), dict(tabs=0, final_pass=0.5))):

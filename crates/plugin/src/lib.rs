@@ -16,6 +16,7 @@ use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
 use form::{Source, Toolpath, flag, num, text, word};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -567,16 +568,16 @@ fn draw_wrapped(job: &Job, st: &setup::Setup, name: &str) -> Result<Value, Plugi
     Ok(reply)
 }
 
-/// Each operation's summary, its warnings with those against the material (`placed`: the
-/// operations that cut the job's material, by name, in the design's coordinates).
-fn summary(ops: &[Operation], placed: &[Operation], st: &setup::Setup) -> Value {
+/// Each operation's summary, its warnings with those against the material (`reach`: where
+/// the operations that cut the job's material reach, by name, in the design's coordinates).
+fn summary(ops: &[Operation], reach: &[setup::Reach], st: &setup::Setup) -> Value {
     let job = planar_job(st);
     json!(
         ops.iter()
             .map(|o| {
                 let mut w = setup::check_tools(std::slice::from_ref(o));
-                if let (Some(j), Some(at)) = (&job, placed.iter().find(|p| p.name == o.name)) {
-                    w.extend(setup::Reach::of(at).notes(j));
+                if let (Some(j), Some(at)) = (&job, reach.iter().find(|r| r.name == o.name)) {
+                    w.extend(at.notes(j));
                 }
                 json!({
                     "operation": o.name,
@@ -600,11 +601,10 @@ pub(crate) fn planar_job(st: &setup::Setup) -> Option<setup::JobSetup> {
 
 /// A saved toolpath's warnings against the material, for its reply's `warning`: cuts into the
 /// bed and off the material, and whether Export G-code will refuse it.
-fn material_warning(ops: &[Operation], st: &setup::Setup) -> Option<String> {
+fn material_warning(reach: &[setup::Reach], st: &setup::Setup) -> Option<String> {
     let j = planar_job(st)?;
-    let reaches: Vec<setup::Reach> = ops.iter().map(setup::Reach::of).collect();
-    let mut w: Vec<String> = reaches.iter().flat_map(|r| r.notes(&j)).collect();
-    if let Err(e) = setup::check_cut_through(&reaches, &j) {
+    let mut w: Vec<String> = reach.iter().flat_map(|r| r.notes(&j)).collect();
+    if let Err(e) = setup::check_cut_through(reach, &j) {
         w.push(format!("Export G-code will refuse it: {e}"));
     }
     Some(w.join("; ")).filter(|w| !w.is_empty())
@@ -673,7 +673,7 @@ fn new_def(job: &Job, kind: Kind, p: &Value, sketch: String, profiles: Vec<usize
 /// Save `def` in the design's list together with `values` (images or models it keeps, the setup)
 /// in one write, then draw it (`shown`, in `plane`'s coordinates) or delete an earlier drawing.
 /// Save a toolpath, with how long its `ops` take as a file of their own and where they reach
-/// (`placed`, cut on `side`: the same operations in the design's coordinates), and draw it
+/// (`reach`, cut on `side`: in the design's coordinates), and draw it
 /// (`shown`) or remove its drawing.
 fn store(
     job: &mut Job,
@@ -681,14 +681,14 @@ fn store(
     def: ToolpathDef,
     ops: &[Operation],
     mut values: Map<String, Value>,
-    shown: Option<(Vec<Operation>, Plane)>,
-    (side, placed): (setup::Side, &[Operation]),
+    shown: Option<(Cow<[Operation]>, Plane)>,
+    (side, reach): (setup::Side, &[setup::Reach]),
 ) -> Result<Value, PluginError> {
     let name = def.name.clone();
     job.upsert(def);
     job.seconds.insert(name.clone(), setup::estimate_ops(ops, st, side).seconds);
     // Where it reaches, for the Toolpaths panel to check against the Job Setup as it changes.
-    job.reach.insert(name.clone(), placed.iter().map(setup::Reach::of).collect());
+    job.reach.insert(name.clone(), reach.to_vec());
     // What it couldn't do (shapes the tool does not fit in), for the Toolpaths panel's Status.
     job.set_warnings(&name, ops);
     // What it was made from, to tell later when the design has moved on (see the Toolpaths panel).
@@ -801,17 +801,18 @@ fn save_image_toolpath(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, P
     let shown = if flag(p, "preview", true) {
         let light = for_drawing(&placed, place.width.max(place.height(&g)));
         let shown = job::compute_image_in(&light, &g, &area).map_err(|e| bad("settings", e.to_string()))?;
-        Some((relief::thin_for_preview(&shown, 12_000), Plane::xy(0.0)))
+        Some((relief::thin_for_preview(&shown, 12_000).into(), Plane::xy(0.0)))
     } else {
         None
     };
     let name = def.name.clone();
-    let preview = store(&mut job, &st, def, &ops, values, shown, (setup::Side::One, &ops))?;
+    let reach: Vec<setup::Reach> = ops.iter().map(setup::Reach::of).collect();
+    let preview = store(&mut job, &st, def, &ops, values, shown, (setup::Side::One, &reach))?;
     Ok(json!({
         "saved": name,
         "image": { "file": place.image, "kept_pixels": [g.w, g.h], "size_mm": [place.width, (place.height(&g) * 1000.0).round() / 1000.0], "at": [place.x, place.y] },
-        "operations": summary(&ops, &ops, &st),
-        "warning": material_warning(&ops, &st),
+        "operations": summary(&ops, &reach, &st),
+        "warning": material_warning(&reach, &st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "source"),
     }))
@@ -889,12 +890,13 @@ fn save_relief(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginErr
         };
         let face_area = turn.as_ref().map_or_else(|| area.clone(), |j| carvepath_engine::sides::turned_area(&area, j));
         let shown = compute_relief_in(&light, &face, &face_area).map_err(|e| bad("settings", e.to_string()))?;
-        Some((relief::thin_for_preview(&shown, 12_000), carvepath_engine::sides::face_plane(turn.as_ref())))
+        Some((relief::thin_for_preview(&shown, 12_000).into(), carvepath_engine::sides::face_plane(turn.as_ref())))
     } else {
         None
     };
     let name = def.name.clone();
-    let preview = store(&mut job, &st, def, &ops, values, shown, (side, &ops))?;
+    let reach: Vec<setup::Reach> = ops.iter().map(setup::Reach::of).collect();
+    let preview = store(&mut job, &st, def, &ops, values, shown, (side, &reach))?;
     let read_by = match rm.by {
         relief::ReadBy::Mesh => "mesh",
         relief::ReadBy::Rays => "rays (kept in the design for export)",
@@ -906,8 +908,8 @@ fn save_relief(t: &Toolpath, p: &Value, form: &Value) -> Result<Value, PluginErr
         "side": src.side.number(),
         "model_samples": { "grid": [hm.nx, hm.ny], "spacing_mm": (hm.d * 10000.0).round() / 10000.0, "read_by": read_by },
         "note": rm.note,
-        "operations": summary(&ops, &ops, &st),
-        "warning": material_warning(&ops, &st),
+        "operations": summary(&ops, &reach, &st),
+        "warning": material_warning(&reach, &st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "source"),
     }))
@@ -1037,17 +1039,19 @@ fn save_sketch_toolpath(def: ToolpathDef, sketch: &Sketch, plane: Plane, mut job
     // material (a sketch off the XY plane is refused there).
     // A two-blank inlay's plug is cut from its own blank, as Export G-code checks it.
     let mut placed: Vec<Operation> = ops.iter().filter(|o| job::cuts_job_material(&def, o)).cloned().collect();
-    let placed = match job::to_machine(&mut placed, plane.origin, plane.x_dir, plane.y_dir) {
-        Ok(()) => placed,
+    let reach: Vec<setup::Reach> = match job::to_machine(&mut placed, plane.origin, plane.x_dir, plane.y_dir) {
+        Ok(()) => placed.iter().map(setup::Reach::of).collect(),
         Err(_) => Vec::new(),
     };
-    let shown = draw.then(|| (ops.clone(), plane));
-    let preview = store(&mut job, st, def, &ops, Map::new(), shown, (setup::Side::One, &placed))?;
+    // A large job's passes take much of the plugin's memory: no copy is kept longer than needed.
+    drop(placed);
+    let shown = draw.then_some((Cow::Borrowed(&ops[..]), plane));
+    let preview = store(&mut job, st, def, &ops, Map::new(), shown, (setup::Side::One, &reach))?;
     Ok(json!({
         "saved": name,
         "sketch": sketch.name,
-        "operations": summary(&ops, &placed, st),
-        "warning": material_warning(&placed, st),
+        "operations": summary(&ops, &reach, st),
+        "warning": material_warning(&reach, st),
         "preview": preview,
         "toolpaths": toolpath_list(&job, "sketch"),
     }))
