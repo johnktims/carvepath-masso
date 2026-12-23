@@ -42,6 +42,8 @@ fn flatten_pline<P: PlineSource<Num = f64>>(p: &P, step: f64) -> Vec<P2> {
             }
         }
     }
+    // A large job keeps thousands of these at once, and the plugin's memory is short.
+    out.shrink_to_fit();
     out
 }
 
