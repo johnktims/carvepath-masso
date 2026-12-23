@@ -7,7 +7,7 @@ from this repository and released together.
 ## Unreleased
 
 - Fixed: a Profile with tabs on many parts failed with "This plugin used all 100,000,000,000 fuel
-  allowed". On 80 mm circles with 4 tabs each it gave out at 26 circles with a 0.5 mm final pass and
+  allowed". On 80 mm circles with 4 tabs each it gave out at 21 circles with a 0.5 mm final pass and
   at 72 without; about 150 and 230 now calculate. A job that is still too large is refused with
   about how many of its shapes to pick, to cut the rest with more toolpaths. No move, tab or
   warning changes.

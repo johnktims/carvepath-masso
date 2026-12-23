@@ -35,7 +35,7 @@ fn tabs_add_little_to_the_work_of_many_circles() {
     for final_pass in [0.0, 0.5] {
         let bare = time(|| profile(&parts, &params(0, final_pass)).unwrap());
         let tabbed = time(|| profile(&parts, &params(4, final_pass)).unwrap());
-        // With a final pass it was 15 times as long, and the plugin gave out at 26 circles.
+        // With a final pass it was 15 times as long, and the plugin gave out at 21 circles.
         assert!(tabbed < 6 * bare, "final pass {final_pass}: {tabbed:?} with tabs, {bare:?} without");
     }
 }
